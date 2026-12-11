@@ -15,6 +15,11 @@
  *          explicito na definicao e implicito na chamada.
  *          `typedef struct {..} nome;` ganha a tag `nome` automaticamente.
  *
+ *          Tambem aceita o estilo C++: declare `void run();` dentro da struct
+ *          (no .h) e defina fora, em qualquer .c:
+ *              void car_t.run(struct car_t *self) { ... }
+ *          Se o 1o parametro nao for o self, `struct T *self` e inserido.
+ *
  * Passo 2: chamadas  <expr>.m(...)  /  <expr>->m(...)  viram
  *          _<struct>_m(&<expr>, ...)  /  _<struct>_m(<expr>, ...)
  *
@@ -446,17 +451,111 @@ has_word (const char *s, const char *w)
     return 0;
 }
 
+static int
+match_word (const char **pp, const char *w)
+{
+    const char *p = *pp;
+    size_t l = strlen (w);
+    while (isspace ((unsigned char)*p))
+        p++;
+    if (strncmp (p, w, l) || is_id (p[l]))
+        return 0;
+    *pp = p + l;
+    return 1;
+}
+
+/* Se o 1o parametro nao for o self (ponteiro p/ a struct), insere
+ * `struct canon *self`. Assim `void run();` vira `(struct car_t *self)`. */
+static char *
+fix_params (const char *params, const char *canon)
+{
+    size_t n = strlen (params);
+    char *inner = dupn (params + 1, n >= 2 ? n - 2 : 0);
+    size_t a = 0, b = strlen (inner), c;
+    int d = 0, expl;
+    sb_t o;
+
+    while (a < b && isspace ((unsigned char)inner[a]))
+        a++;
+    while (b > a && isspace ((unsigned char)inner[b - 1]))
+        b--;
+    for (c = a; c < b && !(inner[c] == ',' && d == 0); c++)
+    {
+        if (inner[c] == '(')
+            d++;
+        else if (inner[c] == ')')
+            d--;
+    }
+    char *first = dupn (inner + a, c - a);
+    const char *p = first;
+    expl = has_word (first, "self");
+    match_word (&p, "const");
+    match_word (&p, "struct");
+    if (match_word (&p, canon))
+    {
+        while (isspace ((unsigned char)*p))
+            p++;
+        if (*p == '*')
+            expl = 1;
+    }
+    free (first);
+    if (expl)
+    {
+        free (inner);
+        return dupn (params, n);
+    }
+    sb_init (&o);
+    sb_puts (&o, "(struct ");
+    sb_puts (&o, canon);
+    sb_puts (&o, " *self");
+    inner[b] = 0;
+    if (b > a && strcmp (inner + a, "void"))
+    {
+        sb_puts (&o, ", ");
+        sb_puts (&o, inner + a);
+    }
+    sb_putc (&o, ')');
+    free (inner);
+    return o.p;
+}
+
+static int
+is_method_decl (const char *h, size_t n)
+{
+    size_t lp = 0;
+
+    while (n > 0 && isspace ((unsigned char)h[n - 1]))
+        n--;
+    if (n == 0 || h[n - 1] != ')')
+        return 0;
+    while (lp < n && h[lp] != '(')
+    {
+        size_t r = skip_lex (h, lp);
+        lp = (r != lp) ? r : lp + 1;
+    }
+    if (lp >= n)
+        return 0;
+    size_t q = lp, a = lp + 1;
+    while (q > 0 && isspace ((unsigned char)h[q - 1]))
+        q--;
+    if (q == 0 || !is_id (h[q - 1]))
+        return 0;
+    while (a < n && isspace ((unsigned char)h[a]))
+        a++;
+    return h[a] != '*';
+}
+
 static void
 emit_sig (sb_t *out, const method_t *m, const char *canon)
 {
-    if (header_mode && !has_word (m->prefix, "static"))
+    if (header_mode && m->body && !has_word (m->prefix, "static"))
         sb_puts (out, "static inline ");
     sb_puts (out, m->prefix);
     sb_puts (out, " _");
     sb_puts (out, canon);
     sb_putc (out, '_');
     sb_puts (out, m->name);
-    sb_puts (out, m->params);
+    sb_puts (out, fix_params (m->params, canon));
 }
 
 static size_t
@@ -508,6 +607,15 @@ do_struct (const char *s, size_t i, size_t k, sb_t *out)
         }
         else if (c == ';' && paren == 0)
         {
+            if (is_method_decl (s + ms, q - ms))
+            { /* void run(); */
+                method_t md = parse_method (s, ms, q, q);
+                md.body = NULL;
+                PUSH (mv, nm, cm, md);
+                q++;
+                ms = q;
+                continue;
+            }
             q++;
             sb_putn (&fl, s + ms, q - ms);
             ms = q;
@@ -570,9 +678,12 @@ do_struct (const char *s, size_t i, size_t k, sb_t *out)
 
     if (nm)
     {
+        size_t nd = 0;
+        for (size_t j = 0; j < nm; j++)
+            nd += !mv[j].body;
         sb_putc (out, '\n');
-        if (nm > 1)
-        { /* prototipos: metodos podem chamar uns aos outros */
+        if (nm > 1 || nd)
+        { /* prototipos */
             for (size_t j = 0; j < nm; j++)
             {
                 sb_putc (out, '\n');
@@ -585,6 +696,8 @@ do_struct (const char *s, size_t i, size_t k, sb_t *out)
         {
             mname_t mn = { tag, mv[j].name };
             PUSH (mnames, nmnames, cmnames, mn);
+            if (!mv[j].body)
+                continue;
             sb_putc (out, '\n');
             emit_sig (out, &mv[j], tag);
             sb_putc (out, '\n');
@@ -595,6 +708,8 @@ do_struct (const char *s, size_t i, size_t k, sb_t *out)
     free (fl.p);
     return s[t] ? t + 1 : t;
 }
+
+static void include_hook (const char *line, size_t n);
 
 static char *
 pass1 (const char *s)
@@ -608,6 +723,8 @@ pass1 (const char *s)
         size_t r = skip_lex (s, i);
         if (r != i)
         {
+            if (s[i] == '#')
+                include_hook (s + i, r - i);
             sb_putn (&out, s + i, r - i);
             i = r;
             continue;
@@ -617,8 +734,37 @@ pass1 (const char *s)
             size_t k = i;
             while (is_id (s[k]))
                 k++;
+            size_t cl = 0, lp = 0, m0 = k + 1, m1 = m0;
+            if (depth == 0 && s[k] == '.' && is_idstart (s[m0]))
+            {
+                while (is_id (s[m1]))
+                    m1++;
+                lp = skip_ws (s, m1);
+                if (s[lp] == '(')
+                {
+                    cl = match_pair (s, lp, '(', ')');
+                    if (s[skip_ws (s, cl)] != '{')
+                        cl = 0;
+                }
+            }
             if (k - i == 6 && !memcmp (s + i, "struct", 6))
                 i = do_struct (s, i, k, &out);
+            else if (cl)
+            { /* void car_t.run(...) { ... } */
+                ent_t *ty = find_ent (types, ntypes, s + i, k - i);
+                const char *canon
+                    = (ty && ty->t.canon) ? ty->t.canon : dupn (s + i, k - i);
+                char *params = dupn (s + lp, cl - lp);
+                mname_t mn = { (char *)canon, dupn (s + m0, m1 - m0) };
+                if (!is_method (canon, s + m0, m1 - m0))
+                    PUSH (mnames, nmnames, cmnames, mn);
+                sb_putc (&out, '_');
+                sb_puts (&out, canon);
+                sb_putc (&out, '_');
+                sb_putn (&out, s + m0, m1 - m0);
+                sb_puts (&out, fix_params (params, canon));
+                i = cl;
+            }
             else
             {
                 sb_putn (&out, s + i, k - i);
