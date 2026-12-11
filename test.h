@@ -5,9 +5,6 @@
 typedef struct
 {
     int value;
-
-    int withValue (Calculator *self, MultiplyCallback cb)
-    {
-        return (self->value = cb (self->value));
-    }
+    
+    int withValue (Calculator *self, MultiplyCallback cb);
 } Calculator;

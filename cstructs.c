@@ -1,8 +1,12 @@
 /*
  * cstructs.c - preprocessador de "structs com metodos" para C puro.
  *
- * Uso:  cstructs [-Idir]... [-H] [entrada [saida]]   (sem args: stdin ->
- * stdout)
+ * Uso:  cstructs [-Idir]... [-H] [-o dir] [entrada [saida]]   (sem args: stdin
+ * -> stdout)
+ *
+ * Com -o dir, os headers (#include "x.h") seguidos tambem sao processados e
+ * gravados em dir/x.h; a entrada vai para dir/<nome dela> se saida nao for
+ * dada. Assim so e preciso rodar nos .c.
  *
  * Multiplos arquivos: `#include "x.h"` (aspas) e seguido, procurando na pasta
  * do arquivo e nos -I. Assim structs com metodos podem viver em .h e ser
@@ -42,6 +46,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define INF ((size_t)-1)
 
@@ -1372,6 +1379,140 @@ mark_visited (const char *path)
     PUSH (visited, nvis, cvis, p);
 }
 
+
+/* ---------- saida de headers (-o dir) ---------- */
+
+static const char *out_dir;   /* -o: pasta onde saem o arquivo e os headers */
+static const char *self_exe;  /* argv[0], para reexecutar nos headers */
+static char *emit_chain = NULL;    /* caminhos em processamento (guarda de ciclos) */
+static char *emitted[1024];
+static int nemitted;
+
+static void
+mkdir_p (const char *dir)
+{
+    char *t = strdup (dir);
+    if (!t)
+        return;
+    for (char *p = t + 1; *p; p++)
+        if (*p == '/')
+        {
+            *p = 0;
+            mkdir (t, 0777);
+            *p = '/';
+        }
+    if (*t)
+        mkdir (t, 0777);
+    free (t);
+}
+
+static char *
+chain_key (const char *path)
+{
+    char *rp = realpath (path, NULL);
+    const char *s = rp ? rp : path;
+    char *k = malloc (strlen (s) + 3);
+    if (k)
+        sprintf (k, "\n%s\n", s);
+    free (rp);
+    return k;
+}
+
+static void
+chain_init (const char *inpath)
+{
+    const char *e = getenv ("CSTRUCTS_EMIT_CHAIN");
+    char *k = inpath ? chain_key (inpath) : NULL;
+    size_t n = (e ? strlen (e) : 0) + (k ? strlen (k) : 0) + 2;
+    emit_chain = malloc (n);
+    if (!emit_chain)
+        return;
+    snprintf (emit_chain, n, "%s%s", e ? e : "", k ? k : "");
+    free (k);
+}
+
+/* Roda este mesmo programa (em modo header) sobre `path`, gravando em
+ * out_dir/<nome do include>. Cada header e emitido uma vez por execucao. */
+static void
+emit_header (const char *path, const char *name, size_t len)
+{
+    if (!out_dir)
+        return;
+    for (int i = 0; i < nemitted; i++)
+        if (!strcmp (emitted[i], path))
+            return;
+    if (nemitted < 1024)
+        emitted[nemitted++] = strdup (path);
+
+    char *key = chain_key (path);
+    if (key && emit_chain && strstr (emit_chain, key)) /* ciclo de includes */
+    {
+        free (key);
+        return;
+    }
+    free (key);
+
+    char *outp = join_path (out_dir, name, len);
+    char *od = dir_of (outp);
+    if (*od)
+        mkdir_p (od);
+
+    fflush (NULL);
+    pid_t pid = fork ();
+    if (pid < 0)
+    {
+        perror ("fork");
+        exit (1);
+    }
+    if (pid == 0)
+    {
+        char *k2 = chain_key (path);
+        size_t n = (emit_chain ? strlen (emit_chain) : 0) + (k2 ? strlen (k2) : 0) + 2;
+        char *nc = malloc (n);
+        if (nc)
+        {
+            snprintf (nc, n, "%s%s", emit_chain ? emit_chain : "", k2 ? k2 : "");
+            setenv ("CSTRUCTS_EMIT_CHAIN", nc, 1);
+        }
+        const char **av = malloc ((ninc * 2 + 12) * sizeof *av);
+        int ac = 0;
+        if (!av)
+            _exit (127);
+        av[ac++] = self_exe;
+        av[ac++] = "-H";
+        for (size_t d = 0; d < ninc; d++)
+        {
+            av[ac++] = "-I";
+            av[ac++] = inc_dirs[d];
+        }
+        av[ac++] = "-o";
+        av[ac++] = *od ? od : ".";
+        av[ac++] = path;
+        av[ac++] = outp;
+        av[ac] = NULL;
+        execvp (self_exe, (char *const *)av);
+        perror (self_exe);
+        _exit (127);
+    }
+    int st = 0;
+    waitpid (pid, &st, 0);
+    if (!WIFEXITED (st) || WEXITSTATUS (st) != 0)
+        exit (1);
+    free (od);
+    free (outp);
+}
+
+/* -o dir sem saida explicita: dir/<nome-base da entrada> */
+static char *
+default_outpath (const char *inpath)
+{
+    const char *b = strrchr (inpath, '/');
+    b = b ? b + 1 : inpath;
+    return join_path (out_dir, b, strlen (b));
+}
+
+static int pre_depth; /* >0 enquanto le headers so para coletar tipos */
+
 static void
 prescan_file (const char *path)
 {
@@ -1388,12 +1529,14 @@ prescan_file (const char *path)
     depth = 0;
     pend = -1;
     header_mode = 1;
+    pre_depth++;
 
     char *p1 = pass1 (src);
     sb_t discard;
     sb_init (&discard);
     proc_range (p1, 0, strlen (p1), &discard, 0);
 
+    pre_depth--;
     free (discard.p);
     free (p1);
     free (src);
@@ -1435,6 +1578,8 @@ include_hook (const char *line, size_t n)
     if (f)
     {
         fclose (f);
+        if (!pre_depth)
+            emit_header (path, line + i, q - i);
         if (!was_visited (path))
         {
             mark_visited (path);
@@ -1618,12 +1763,18 @@ main (int argc, char **argv)
 {
     FILE *in = stdin, *outf = stdout;
     const char *inpath = NULL, *outpath = NULL;
+    char *def_out = NULL;
 
+    self_exe = argv[0];
     for (int a = 1; a < argc; a++)
     {
         if (!strcmp (argv[a], "-H"))
         {
             header_mode = 1;
+        }
+        else if (!strcmp (argv[a], "-o") && a + 1 < argc)
+        {
+            out_dir = argv[++a];
         }
         else if (!strncmp (argv[a], "-I", 2))
         {
@@ -1640,6 +1791,13 @@ main (int argc, char **argv)
         {
             outpath = argv[a];
         }
+    }
+    if (out_dir && inpath && strcmp (inpath, "-"))
+    {
+        mkdir_p (out_dir);
+        chain_init (inpath);
+        if (!outpath)
+            outpath = def_out = default_outpath (inpath);
     }
     if (inpath && strcmp (inpath, "-"))
     {

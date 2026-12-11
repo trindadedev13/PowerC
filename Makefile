@@ -13,10 +13,7 @@ clambda: clambda.c
 cstructs: cstructs.c
 	$(CC) $(CFLAGS) -o $@ $^
 
-test: clambda cstructs test.h test.c
-	mkdir -p generated/stage
-	./cstructs test.h generated/stage/test.h
-	./clambda -H generated/stage/test.h generated/test.h
-	./cstructs test.c generated/stage/test.c
-	./clambda generated/stage/test.c generated/test_clambdas.c
-	$(CC) $(CFLAGS) -o test generated/test_clambdas.c
+test: clambda cstructs test.c test.h
+	./cstructs -o generated/1 test.c
+	./clambda -o generated/2 generated/1/test.c
+	$(CC) $(CFLAGS) -o test generated/2/test.c

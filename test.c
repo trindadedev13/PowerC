@@ -1,7 +1,6 @@
 #include <stdio.h>
 #include "test.h"
 
-
 int
 main (void)
 {
@@ -11,4 +10,9 @@ main (void)
     });
     printf ("c.value = %d\n", c.value);
     return 0;
+}
+
+int Calculator.withValue (Calculator *self, MultiplyCallback cb)
+{
+    return (self->value = cb (self->value));
 }
