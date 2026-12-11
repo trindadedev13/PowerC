@@ -23,8 +23,15 @@
  * Chamadas a variaveis de tipo #closure sao reescritas automaticamente:
  *   f(a, b)  ->  f.fn(f.env, a, b)
  *
+ * Varios arquivos (.h e .c):
+ *   `#include "x.h"` (aspas) e seguido: os tipos #lambda/#closure, os
+ *   prototipos e as variaveis declaradas em x.h valem em quem o inclui. Basta
+ *   rodar o clambda em cada .h e em cada .c. As pastas de busca sao a do
+ *   arquivo e as dadas com -I. Em .h (ou com -H) os nomes gerados ganham um
+ *   sufixo unico, para nao colidir com as lambdas do .c que o inclui.
+ *
  * Compilar: cc -O2 -o clambda clambda.c
- * Usar:     ./clambda in.c [out.c]
+ * Usar:     ./clambda [-Idir]... [-H] in.c [out.c]
  */
 #include <ctype.h>
 #include <stdarg.h>
@@ -32,12 +39,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAXT 64
-#define MAXF 256
+#define MAXT 128
+#define MAXF 1024
 #define MAXP 16
-#define MAXV 512
+#define MAXV 1024
 #define MAXC 32
 #define MAXE 32
+#define MAXI 32
+#define MAXVIS 256
 
 typedef struct
 {
@@ -83,6 +92,15 @@ static Func funcs[MAXF];
 static int nfuncs;
 static Var vars[MAXV];
 static int nvars;
+
+/* multi-arquivo */
+static char *inc_dirs[MAXI];
+static int ninc;
+static char *visited[MAXVIS];
+static int nvis;
+static const char *cur_dir = "";
+static int header_mode;
+static char file_tag[64]; /* sufixo dos nomes gerados (so em .h) */
 
 /* ---------- utilitarios ---------- */
 
@@ -962,6 +980,144 @@ infer_target (const char *s, size_t idx)
     return NULL;
 }
 
+/* ---------- multi-arquivo: #include "x.h" ---------- */
+
+static char *expand_decls (const char *src);
+static void collect_vars (const char *s);
+static void collect_funcs (const char *s);
+
+static char *
+read_file (const char *path)
+{
+    FILE *f = fopen (path, "rb");
+    if (!f)
+        return NULL;
+    Buf b = { 0 };
+    char tmp[4096];
+    size_t n;
+    while ((n = fread (tmp, 1, sizeof tmp, f)) > 0)
+        buf_addn (&b, tmp, n);
+    fclose (f);
+    return buf_take (&b);
+}
+
+static char *
+dir_of (const char *path)
+{
+    const char *sl = strrchr (path, '/');
+    return sl ? dupn (path, (size_t)(sl - path)) : dupn ("", 0);
+}
+
+static char *
+join_path (const char *dir, const char *name, size_t len)
+{
+    size_t dl = strlen (dir);
+    char *r = malloc (dl + len + 2);
+    if (!r)
+        die ("sem memoria");
+    if (dl)
+    {
+        memcpy (r, dir, dl);
+        r[dl++] = '/';
+    }
+    memcpy (r + dl, name, len);
+    r[dl + len] = 0;
+    return r;
+}
+
+static int
+seen_path (const char *p)
+{
+    for (int i = 0; i < nvis; i++)
+        if (!strcmp (visited[i], p))
+            return 1;
+    return 0;
+}
+
+static void
+mark_path (const char *p)
+{
+    if (nvis < MAXVIS)
+        visited[nvis++] = strdup (p);
+}
+
+static void prescan_includes (const char *src, const char *dir);
+
+/* Le um header: registra os seus tipos, prototipos e variaveis. */
+static void
+load_header (const char *name, size_t len, const char *dir)
+{
+    char *path = join_path (dir, name, len);
+    char *txt = read_file (path);
+    for (int d = 0; !txt && d < ninc; d++)
+    {
+        free (path);
+        path = join_path (inc_dirs[d], name, len);
+        txt = read_file (path);
+    }
+    if (txt && !seen_path (path))
+    {
+        mark_path (path);
+        char *hd = dir_of (path);
+        prescan_includes (txt, hd); /* dependencias primeiro */
+        char *e = expand_decls (txt);
+        collect_vars (e);
+        collect_funcs (e);
+        free (e);
+        free (hd);
+    }
+    free (txt);
+    free (path);
+}
+
+static void
+prescan_includes (const char *src, const char *dir)
+{
+    const char *p = src;
+    while (*p)
+    {
+        const char *le = strchr (p, '\n');
+        if (!le)
+            le = p + strlen (p);
+        const char *q = p;
+        while (q < le && (*q == ' ' || *q == '\t'))
+            q++;
+        if (q < le && *q == '#')
+        {
+            q++;
+            while (q < le && (*q == ' ' || *q == '\t'))
+                q++;
+            if (le - q > 7 && !strncmp (q, "include", 7))
+            {
+                q += 7;
+                while (q < le && (*q == ' ' || *q == '\t'))
+                    q++;
+                if (q < le && *q == '"')
+                {
+                    const char *e = memchr (q + 1, '"', (size_t)(le - q - 1));
+                    if (e)
+                        load_header (q + 1, (size_t)(e - (q + 1)), dir);
+                }
+            }
+        }
+        p = *le ? le + 1 : le;
+    }
+}
+
+static void
+set_file_tag (const char *path)
+{
+    const char *b = strrchr (path, '/');
+    unsigned h = 2166136261u;
+    size_t k = 0;
+    b = b ? b + 1 : path;
+    for (const char *c = path; *c; c++)
+        h = (h ^ (unsigned char)*c) * 16777619u;
+    for (; *b && k < 24; b++)
+        file_tag[k++] = isid (*b) ? *b : '_';
+    snprintf (file_tag + k, sizeof file_tag - k, "_%08x_", h);
+}
+
 /* ---------- transformacoes ---------- */
 
 /* "#lambda ..." / "#closure ..." -> typedef, e regista o tipo. */
@@ -1210,6 +1366,7 @@ check_param_conflicts (const char *params, Cap *caps, int nc)
 static char *
 process (const char *src)
 {
+    prescan_includes (src, cur_dir);
     char *s = expand_decls (src);
     collect_vars (s);
     {
@@ -1273,7 +1430,8 @@ process (const char *src)
         check_param_conflicts (params, caps, nc);
 
         int id = ++counter;
-        char *name = xasprintf ("_generated_lambda_%d", id);
+        char *name = xasprintf ("_generated_lambda_%s%d", file_tag, id);
+        char *envname = xasprintf ("_lambda_env_%s%d", file_tag, id);
 
         /* substitui as variaveis capturadas dentro do corpo */
         char *nb = body;
@@ -1290,7 +1448,7 @@ process (const char *src)
         Buf fn = { 0 };
         if (nc)
         {
-            buf_addf (&fn, "struct _lambda_env_%d {\n", id);
+            buf_addf (&fn, "struct %s {\n", envname);
             for (int k = 0; k < nc; k++)
                 buf_addf (&fn, "    %s %s%s;\n", caps[k].type,
                           caps[k].byref ? "*" : "", caps[k].name);
@@ -1307,10 +1465,9 @@ process (const char *src)
         buf_addn (&fn, "{", 1);
         if (closure && nc)
             buf_addf (&fn,
-                      "\n    struct _lambda_env_%d *const _env = (struct "
-                      "_lambda_env_%d *)_env_;"
+                      "\n    struct %s *const _env = (struct %s *)_env_;"
                       "\n    (void)_env;",
-                      id, id);
+                      envname, envname);
         else if (closure)
             buf_add (&fn, "\n    (void)_env_;");
         buf_add (&fn, nb + 1);
@@ -1332,8 +1489,8 @@ process (const char *src)
             for (int k = 0; k < nc; k++)
                 buf_addf (&init, "%s%s%s", k ? ", " : "",
                           caps[k].byref ? "&" : "", caps[k].name);
-            expr = xasprintf ("(%s){ %s, &(struct _lambda_env_%d){ %s } }",
-                              target->name, name, id, init.d);
+            expr = xasprintf ("(%s){ %s, &(struct %s){ %s } }",
+                              target->name, name, envname, init.d);
             free (init.d);
         }
 
@@ -1350,6 +1507,7 @@ process (const char *src)
         free (t);
         free (fnstr);
         free (name);
+        free (envname);
         free (nb);
         free (params);
         free (ret);
@@ -1362,36 +1520,52 @@ process (const char *src)
 int
 main (int argc, char **argv)
 {
-    if (argc < 2)
+    const char *inpath = NULL, *outpath = NULL;
+    for (int a = 1; a < argc; a++)
     {
-        fprintf (stderr, "uso: %s in.c [out.c]\n", argv[0]);
+        if (!strcmp (argv[a], "-H"))
+            header_mode = 1;
+        else if (!strncmp (argv[a], "-I", 2))
+        {
+            const char *d = argv[a][2] ? argv[a] + 2
+                                       : (a + 1 < argc ? argv[++a] : "");
+            if (ninc < MAXI)
+                inc_dirs[ninc++] = strdup (d);
+        }
+        else if (!inpath)
+            inpath = argv[a];
+        else if (!outpath)
+            outpath = argv[a];
+    }
+    if (!inpath)
+    {
+        fprintf (stderr, "uso: %s [-Idir]... [-H] in.c [out.c]\n", argv[0]);
         return 1;
     }
-    FILE *f = fopen (argv[1], "rb");
-    if (!f)
-    {
-        perror (argv[1]);
-        return 1;
-    }
-    fseek (f, 0, SEEK_END);
-    long sz = ftell (f);
-    fseek (f, 0, SEEK_SET);
-    char *src = malloc ((size_t)sz + 1);
+    char *src = read_file (inpath);
     if (!src)
-        die ("sem memoria");
-    size_t rd = fread (src, 1, (size_t)sz, f);
-    src[rd] = 0;
-    fclose (f);
+    {
+        perror (inpath);
+        return 1;
+    }
+    size_t l = strlen (inpath);
+    if ((l > 2 && !strcmp (inpath + l - 2, ".h"))
+        || (l > 4 && !strcmp (inpath + l - 4, ".hpp")))
+        header_mode = 1;
+    if (header_mode)
+        set_file_tag (inpath);
+    cur_dir = dir_of (inpath);
+    mark_path (inpath);
 
     char *out = process (src);
-    FILE *o = argc > 2 ? fopen (argv[2], "wb") : stdout;
+    FILE *o = outpath ? fopen (outpath, "wb") : stdout;
     if (!o)
     {
-        perror (argv[2]);
+        perror (outpath);
         return 1;
     }
     fputs (out, o);
-    if (argc > 2)
+    if (outpath)
         fclose (o);
     return 0;
 }
