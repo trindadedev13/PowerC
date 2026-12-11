@@ -1,7 +1,13 @@
 /*
  * cstructs.c - preprocessador de "structs com metodos" para C puro.
  *
- * Uso:  cstructs [entrada.c [saida.c]]      (sem args: stdin -> stdout)
+ * Uso:  cstructs [-Idir]... [-H] [entrada [saida]]   (sem args: stdin ->
+ * stdout)
+ *
+ * Multiplos arquivos: `#include "x.h"` (aspas) e seguido, procurando na pasta
+ * do arquivo e nos -I. Assim structs com metodos podem viver em .h e ser
+ * usadas em qualquer .c. Rode o cstructs em cada .h e .c; em .h (ou com -H)
+ * os metodos saem como `static inline`, entao nao ha definicao duplicada.
  *
  * Passo 1: funcoes definidas dentro de uma struct viram funcoes livres
  *          _<struct>_<metodo>, emitidas logo apos a struct (com prototipos
@@ -23,8 +29,8 @@
  *              (*p).run(), (&c)->run()
  *
  * Limitacoes restantes: structs com metodos precisam estar no escopo de
- * arquivo; corpos de #define nao sao reescritos; tipos vindos de macros ou
- * de typedefs de headers nao-padrao sao tratados como desconhecidos.
+ * arquivo; corpos de #define nao sao reescritos; includes <...> nao sao
+ * seguidos (tipos de la sao desconhecidos).
  */
 #include <ctype.h>
 #include <stdarg.h>
@@ -423,9 +429,28 @@ ends_with_word (const sb_t *b, const char *w)
     return e == l || !is_id (b->p[e - l - 1]);
 }
 
+static int header_mode; /* arquivo e um .h: metodos viram static inline */
+static char **inc_dirs;
+static size_t ninc, cinc; /* -I */
+static char **visited;
+static size_t nvis, cvis;
+static char *cur_dir = "";
+
+static int
+has_word (const char *s, const char *w)
+{
+    size_t l = strlen (w);
+    for (const char *p = s; (p = strstr (p, w)); p++)
+        if ((p == s || !is_id (p[-1])) && !is_id (p[l]))
+            return 1;
+    return 0;
+}
+
 static void
 emit_sig (sb_t *out, const method_t *m, const char *canon)
 {
+    if (header_mode && !has_word (m->prefix, "static"))
+        sb_puts (out, "static inline ");
     sb_puts (out, m->prefix);
     sb_puts (out, " _");
     sb_puts (out, canon);
@@ -1158,6 +1183,121 @@ parse_unary (const char *s, size_t *pi, size_t end, sb_t *out)
     return t;
 }
 
+/* ---------- #include "..." : aprende tipos/metodos de outros arquivos
+ * ---------- */
+
+static char *read_all (FILE *f);
+
+static char *
+join_path (const char *dir, const char *name, size_t len)
+{
+    size_t dl = strlen (dir);
+    char *r = xrealloc (NULL, dl + len + 2);
+    if (dl)
+    {
+        memcpy (r, dir, dl);
+        r[dl++] = '/';
+    }
+    memcpy (r + dl, name, len);
+    r[dl + len] = 0;
+    return r;
+}
+
+static char *
+dir_of (const char *path)
+{
+    const char *sl = strrchr (path, '/');
+    return sl ? dupn (path, (size_t)(sl - path)) : dupn ("", 0);
+}
+
+static int
+was_visited (const char *path)
+{
+    for (size_t i = 0; i < nvis; i++)
+        if (!strcmp (visited[i], path))
+            return 1;
+    return 0;
+}
+
+static void
+mark_visited (const char *path)
+{
+    char *p = dupn (path, strlen (path));
+    PUSH (visited, nvis, cvis, p);
+}
+
+static void
+prescan_file (const char *path)
+{
+    FILE *f = fopen (path, "rb");
+    if (!f)
+        return;
+    char *src = read_all (f);
+    fclose (f);
+
+    char *saved_dir = cur_dir;
+    int sdepth = depth, shdr = header_mode;
+    long spend = pend;
+    cur_dir = dir_of (path);
+    depth = 0;
+    pend = -1;
+    header_mode = 1;
+
+    char *p1 = pass1 (src);
+    sb_t discard;
+    sb_init (&discard);
+    proc_range (p1, 0, strlen (p1), &discard, 0);
+
+    free (discard.p);
+    free (p1);
+    free (src);
+    free (cur_dir);
+    cur_dir = saved_dir;
+    depth = sdepth;
+    pend = spend;
+    header_mode = shdr;
+}
+
+/* line: "#   include "arq.h"" */
+static void
+include_hook (const char *line, size_t n)
+{
+    size_t i = 1, q;
+    while (i < n && (line[i] == ' ' || line[i] == '\t'))
+        i++;
+    if (n - i < 7 || memcmp (line + i, "include", 7))
+        return;
+    i += 7;
+    while (i < n && (line[i] == ' ' || line[i] == '\t'))
+        i++;
+    if (i >= n || line[i] != '"')
+        return;
+    q = ++i;
+    while (q < n && line[q] != '"')
+        q++;
+    if (q >= n)
+        return;
+
+    char *path = join_path (cur_dir, line + i, q - i);
+    FILE *f = fopen (path, "rb");
+    for (size_t d = 0; !f && d < ninc; d++)
+    {
+        free (path);
+        path = join_path (inc_dirs[d], line + i, q - i);
+        f = fopen (path, "rb");
+    }
+    if (f)
+    {
+        fclose (f);
+        if (!was_visited (path))
+        {
+            mark_visited (path);
+            prescan_file (path);
+        }
+    }
+    free (path);
+}
+
 static void
 proc_range (const char *s, size_t i, size_t end, sb_t *out, int paren)
 {
@@ -1170,7 +1310,10 @@ proc_range (const char *s, size_t i, size_t end, sb_t *out, int paren)
         {
             sb_putn (out, s + i, r - i);
             if (s[i] == '#')
+            {
+                include_hook (s + i, r - i);
                 decl_ok = 1;
+            }
             else if (s[i] != '/')
                 decl_ok = 0;
             i = r;
@@ -1328,11 +1471,43 @@ int
 main (int argc, char **argv)
 {
     FILE *in = stdin, *outf = stdout;
+    const char *inpath = NULL, *outpath = NULL;
 
-    if (argc > 1 && strcmp (argv[1], "-") && !(in = fopen (argv[1], "rb")))
-        die ("nao consegui abrir '%s'", argv[1]);
-    if (argc > 2 && !(outf = fopen (argv[2], "wb")))
-        die ("nao consegui criar '%s'", argv[2]);
+    for (int a = 1; a < argc; a++)
+    {
+        if (!strcmp (argv[a], "-H"))
+        {
+            header_mode = 1;
+        }
+        else if (!strncmp (argv[a], "-I", 2))
+        {
+            char *d
+                = argv[a][2] ? argv[a] + 2 : (a + 1 < argc ? argv[++a] : "");
+            char *dd = dupn (d, strlen (d));
+            PUSH (inc_dirs, ninc, cinc, dd);
+        }
+        else if (!inpath)
+        {
+            inpath = argv[a];
+        }
+        else if (!outpath)
+        {
+            outpath = argv[a];
+        }
+    }
+    if (inpath && strcmp (inpath, "-"))
+    {
+        size_t l = strlen (inpath);
+        if (!(in = fopen (inpath, "rb")))
+            die ("nao consegui abrir '%s'", inpath);
+        if ((l > 2 && !strcmp (inpath + l - 2, ".h"))
+            || (l > 4 && !strcmp (inpath + l - 4, ".hpp")))
+            header_mode = 1;
+        cur_dir = dir_of (inpath);
+        mark_visited (inpath);
+    }
+    if (outpath && !(outf = fopen (outpath, "wb")))
+        die ("nao consegui criar '%s'", outpath);
 
     char *src = read_all (in);
     char *p1 = pass1 (src);
