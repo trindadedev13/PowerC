@@ -12,7 +12,18 @@ main (void)
     return 0;
 }
 
+/////// Calculator ///////
+// Here we implement 
 int Calculator.withValue (Calculator *self, MultiplyCallback cb)
 {
     return (self->value = cb (self->value));
+}
+
+/////// Car ///////
+// here we implement
+// yes, you have to use 'struct' tag here
+// ik it's ugly, so you can just use typedef like in Calculator
+void struct car_t.run(struct car_t *self)
+{
+    puts("Running...");
 }
