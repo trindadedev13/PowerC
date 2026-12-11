@@ -1,0 +1,1345 @@
+/*
+ * cstructs.c - preprocessador de "structs com metodos" para C puro.
+ *
+ * Uso:  cstructs [entrada.c [saida.c]]      (sem args: stdin -> stdout)
+ *
+ * Passo 1: funcoes definidas dentro de uma struct viram funcoes livres
+ *          _<struct>_<metodo>, emitidas logo apos a struct (com prototipos
+ *          quando ha mais de um metodo). O primeiro parametro (self) e
+ *          explicito na definicao e implicito na chamada.
+ *          `typedef struct {..} nome;` ganha a tag `nome` automaticamente.
+ *
+ * Passo 2: chamadas  <expr>.m(...)  /  <expr>->m(...)  viram
+ *          _<struct>_m(&<expr>, ...)  /  _<struct>_m(<expr>, ...)
+ *
+ *          Um analisador de tipos leve acompanha:
+ *            - escopos de bloco, parametros, for(...) e shadowing
+ *            - declaracoes completas: qualificadores, varios declaradores
+ *              (struct T a, *b, c[4];), arrays, ponteiros, inicializadores
+ *            - typedefs (de struct, de ponteiro, de typedef)
+ *            - campos do tipo struct (a.b.run(), self->next->run())
+ *            - retorno de funcoes e metodos (f()->run(), c.clone()->run())
+ *            - arrays (arr[i].run()), casts ((struct T *)p)->run(),
+ *              (*p).run(), (&c)->run()
+ *
+ * Limitacoes restantes: structs com metodos precisam estar no escopo de
+ * arquivo; corpos de #define nao sao reescritos; tipos vindos de macros ou
+ * de typedefs de headers nao-padrao sao tratados como desconhecidos.
+ */
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define INF ((size_t)-1)
+
+/* ---------- utilidades ---------- */
+
+static void
+die (const char *fmt, ...)
+{
+    va_list ap;
+    va_start (ap, fmt);
+    fputs ("cstructs: ", stderr);
+    vfprintf (stderr, fmt, ap);
+    fputc ('\n', stderr);
+    va_end (ap);
+    exit (1);
+}
+
+static void *
+xrealloc (void *p, size_t n)
+{
+    p = realloc (p, n);
+    if (!p)
+        die ("sem memoria");
+    return p;
+}
+
+static char *
+dupn (const char *s, size_t n)
+{
+    char *r = xrealloc (NULL, n + 1);
+    memcpy (r, s, n);
+    r[n] = 0;
+    return r;
+}
+
+#define PUSH(arr, n, cap, item)                                               \
+    do                                                                        \
+    {                                                                         \
+        if ((n) == (cap))                                                     \
+        {                                                                     \
+            (cap) = (cap) ? (cap) * 2 : 8;                                    \
+            (arr) = xrealloc ((arr), (cap) * sizeof *(arr));                  \
+        }                                                                     \
+        (arr)[(n)++] = (item);                                                \
+    } while (0)
+
+typedef struct
+{
+    char *p;
+    size_t len, cap;
+} sb_t;
+
+static void
+sb_init (sb_t *b)
+{
+    b->cap = 64;
+    b->len = 0;
+    b->p = xrealloc (NULL, b->cap);
+    b->p[0] = 0;
+}
+
+static void
+sb_putn (sb_t *b, const char *s, size_t n)
+{
+    while (b->len + n + 1 > b->cap)
+        b->cap *= 2;
+    b->p = xrealloc (b->p, b->cap);
+    memcpy (b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = 0;
+}
+
+static void
+sb_puts (sb_t *b, const char *s)
+{
+    sb_putn (b, s, strlen (s));
+}
+static void
+sb_putc (sb_t *b, char c)
+{
+    sb_putn (b, &c, 1);
+}
+
+static int
+is_idstart (int c)
+{
+    return isalpha (c) || c == '_';
+}
+static int
+is_id (int c)
+{
+    return isalnum (c) || c == '_';
+}
+
+static size_t
+skipw (const char *s, size_t p, size_t end)
+{
+    while (p < end && s[p] && isspace ((unsigned char)s[p]))
+        p++;
+    return p;
+}
+
+static size_t
+skip_ws (const char *s, size_t i)
+{
+    return skipw (s, i, INF);
+}
+
+static int
+is_bol (const char *s, size_t i)
+{
+    while (i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t'))
+        i--;
+    return i == 0 || s[i - 1] == '\n';
+}
+
+/* Se em s[i] comeca comentario, string, char ou linha de preprocessador,
+ * retorna o indice logo apos; senao retorna i. */
+static size_t
+skip_lex (const char *s, size_t i)
+{
+    if (s[i] == '/' && s[i + 1] == '/')
+    {
+        while (s[i] && s[i] != '\n')
+            i++;
+        return i;
+    }
+    if (s[i] == '/' && s[i + 1] == '*')
+    {
+        i += 2;
+        while (s[i] && !(s[i] == '*' && s[i + 1] == '/'))
+            i++;
+        return s[i] ? i + 2 : i;
+    }
+    if (s[i] == '"' || s[i] == '\'')
+    {
+        char q = s[i++];
+        while (s[i] && s[i] != q)
+        {
+            if (s[i] == '\\' && s[i + 1])
+                i++;
+            i++;
+        }
+        return s[i] ? i + 1 : i;
+    }
+    if (s[i] == '#' && is_bol (s, i))
+    {
+        while (s[i] && s[i] != '\n')
+        {
+            if (s[i] == '\\' && s[i + 1])
+                i++;
+            i++;
+        }
+        return i;
+    }
+    return i;
+}
+
+/* s[i] == o; retorna o indice logo apos o delimitador que fecha. */
+static size_t
+match_pair (const char *s, size_t i, char o, char c)
+{
+    int d = 0;
+    while (s[i])
+    {
+        size_t r = skip_lex (s, i);
+        if (r != i)
+        {
+            i = r;
+            continue;
+        }
+        if (s[i] == o)
+            d++;
+        else if (s[i] == c && --d == 0)
+            return i + 1;
+        i++;
+    }
+    die ("'%c' sem o '%c' correspondente", o, c);
+    return 0;
+}
+
+static size_t
+match_any (const char *s, size_t i)
+{
+    char c = s[i];
+    return match_pair (s, i, c, c == '(' ? ')' : c == '[' ? ']' : '}');
+}
+
+static int
+in_list (const char *w, size_t n, const char *const *l)
+{
+    for (; *l; l++)
+        if (strlen (*l) == n && !memcmp (*l, w, n))
+            return 1;
+    return 0;
+}
+
+static int
+word_is (const char *w, size_t n, const char *lit)
+{
+    return strlen (lit) == n && !memcmp (w, lit, n);
+}
+
+static const char *const k_qual[]
+    = { "const",         "volatile", "restrict",      "__restrict",
+        "static",        "extern",   "register",      "auto",
+        "inline",        "__inline", "_Thread_local", "_Noreturn",
+        "__extension__", NULL };
+static const char *const k_base[]
+    = { "int",   "char",   "short", "long",  "unsigned", "signed",
+        "float", "double", "void",  "_Bool", "_Complex", NULL };
+static const char *const k_stmt[]
+    = { "return",   "goto",   "case",   "default", "break",
+        "continue", "sizeof", "typeof", "else",    "do",
+        "if",       "for",    "while",  "switch",  NULL };
+static const char *const k_std[]
+    = { "size_t",   "ssize_t",   "ptrdiff_t", "intptr_t", "uintptr_t",
+        "intmax_t", "uintmax_t", "int8_t",    "int16_t",  "int32_t",
+        "int64_t",  "uint8_t",   "uint16_t",  "uint32_t", "uint64_t",
+        "FILE",     "va_list",   "bool",      "wchar_t",  "off_t",
+        "time_t",   "clock_t",   "pid_t",     NULL };
+
+static size_t
+skip_quals (const char *s, size_t p, size_t end)
+{
+    for (;;)
+    {
+        size_t k;
+        p = skipw (s, p, end);
+        if (p >= end || !is_idstart (s[p]))
+            return p;
+        for (k = p; is_id (s[k]); k++)
+            ;
+        if (word_is (s + p, k - p, "const")
+            || word_is (s + p, k - p, "volatile")
+            || word_is (s + p, k - p, "restrict")
+            || word_is (s + p, k - p, "__restrict"))
+            p = k;
+        else
+            return p;
+    }
+}
+
+/* ---------- tipos e tabelas ---------- */
+
+typedef struct
+{
+    const char *canon;
+    int ptr;
+} ty_t; /* canon NULL = ? */
+static const ty_t TY_UNK = { NULL, 0 };
+
+typedef struct
+{
+    char *name;
+    ty_t t;
+} ent_t;
+typedef struct
+{
+    char *owner, *name;
+    ty_t t;
+} field_t;
+typedef struct
+{
+    char *canon, *name;
+} mname_t;
+
+static ent_t *types, *vars, *fns;
+static size_t ntypes, ctypes, nvars, cvars, nfns, cfns;
+static field_t *fields;
+static size_t nfields, cfields;
+static mname_t *mnames;
+static size_t nmnames, cmnames;
+static size_t *scopes;
+static size_t nscopes, cscopes;
+static long pend = -1; /* inicio de escopo reservado p/ o proximo '{' */
+static int depth;      /* profundidade de chaves */
+static int anon_n;
+
+static void
+add_ent (ent_t **a, size_t *n, size_t *c, const char *name, size_t len, ty_t t)
+{
+    ent_t e = { dupn (name, len), t };
+    PUSH (*a, *n, *c, e);
+}
+
+static ent_t *
+find_ent (ent_t *a, size_t n, const char *name, size_t len)
+{
+    while (n-- > 0)
+        if (strlen (a[n].name) == len && !memcmp (a[n].name, name, len))
+            return &a[n];
+    return NULL;
+}
+
+static void
+reg_field (const char *owner, const char *name, size_t len, ty_t t)
+{
+    field_t f = { dupn (owner, strlen (owner)), dupn (name, len), t };
+    PUSH (fields, nfields, cfields, f);
+}
+
+static ty_t
+find_field (const char *owner, const char *name, size_t len)
+{
+    size_t i = nfields;
+    while (i-- > 0)
+        if (!strcmp (fields[i].owner, owner) && strlen (fields[i].name) == len
+            && !memcmp (fields[i].name, name, len))
+            return fields[i].t;
+    return TY_UNK;
+}
+
+static int
+is_method (const char *canon, const char *name, size_t len)
+{
+    for (size_t i = 0; i < nmnames; i++)
+        if (!strcmp (mnames[i].canon, canon) && strlen (mnames[i].name) == len
+            && !memcmp (mnames[i].name, name, len))
+            return 1;
+    return 0;
+}
+
+static void
+scope_push (void)
+{
+    size_t mark = pend >= 0 ? (size_t)pend : nvars;
+    pend = -1;
+    PUSH (scopes, nscopes, cscopes, mark);
+}
+
+static void
+scope_pop (void)
+{
+    if (nscopes > 0)
+        nvars = scopes[--nscopes];
+}
+
+/* ---------- passo 1: extrair metodos das structs ---------- */
+
+typedef struct
+{
+    char *prefix, *name, *params, *body;
+} method_t;
+
+static int
+is_method_header (const char *h, size_t n)
+{
+    while (n > 0 && isspace ((unsigned char)h[n - 1]))
+        n--;
+    return n > 0 && h[n - 1] == ')' && memchr (h, '(', n);
+}
+
+static method_t
+parse_method (const char *s, size_t ms, size_t q, size_t after)
+{
+    method_t m;
+    size_t lp = ms;
+    while (lp < q && s[lp] != '(')
+    {
+        size_t r = skip_lex (s, lp);
+        lp = (r != lp) ? r : lp + 1;
+    }
+    size_t ne = lp, ns, pe = match_pair (s, lp, '(', ')');
+    while (ne > ms && isspace ((unsigned char)s[ne - 1]))
+        ne--;
+    ns = ne;
+    while (ns > ms && is_id (s[ns - 1]))
+        ns--;
+    if (ns == ne)
+        die ("metodo sem nome");
+    size_t ps = skip_ws (s, ms), pend_ = ns;
+    while (pend_ > ps && isspace ((unsigned char)s[pend_ - 1]))
+        pend_--;
+    m.name = dupn (s + ns, ne - ns);
+    m.prefix = dupn (s + ps, pend_ > ps ? pend_ - ps : 0);
+    m.params = dupn (s + lp, pe - lp);
+    m.body = dupn (s + q, after - q);
+    return m;
+}
+
+static int
+ends_with_word (const sb_t *b, const char *w)
+{
+    size_t e = b->len, l = strlen (w);
+    while (e > 0 && isspace ((unsigned char)b->p[e - 1]))
+        e--;
+    if (e < l || memcmp (b->p + e - l, w, l))
+        return 0;
+    return e == l || !is_id (b->p[e - l - 1]);
+}
+
+static void
+emit_sig (sb_t *out, const method_t *m, const char *canon)
+{
+    sb_puts (out, m->prefix);
+    sb_puts (out, " _");
+    sb_puts (out, canon);
+    sb_putc (out, '_');
+    sb_puts (out, m->name);
+    sb_puts (out, m->params);
+}
+
+static size_t
+do_struct (const char *s, size_t i, size_t k, sb_t *out)
+{
+    size_t p = skip_ws (s, k);
+    char *tag = NULL;
+
+    if (is_idstart (s[p]))
+    {
+        size_t e = p;
+        while (is_id (s[e]))
+            e++;
+        tag = dupn (s + p, e - p);
+        p = skip_ws (s, e);
+    }
+    if (s[p] != '{')
+    { /* so uma referencia a struct, nao uma definicao */
+        free (tag);
+        sb_putn (out, s + i, k - i);
+        return k;
+    }
+
+    int is_td = ends_with_word (out, "typedef");
+    size_t bend = match_pair (s, p, '{', '}');
+    size_t end = bend - 1, q = p + 1, ms = q;
+    int paren = 0;
+    sb_t fl;
+    method_t *mv = NULL;
+    size_t nm = 0, cm = 0;
+
+    sb_init (&fl);
+    while (q < end)
+    {
+        size_t r = skip_lex (s, q);
+        if (r != q)
+        {
+            q = r;
+            continue;
+        }
+        char c = s[q];
+        if (c == '(')
+        {
+            paren++;
+        }
+        else if (c == ')')
+        {
+            paren--;
+        }
+        else if (c == ';' && paren == 0)
+        {
+            q++;
+            sb_putn (&fl, s + ms, q - ms);
+            ms = q;
+            continue;
+        }
+        else if (c == '{' && paren == 0)
+        {
+            size_t after = match_pair (s, q, '{', '}');
+            if (is_method_header (s + ms, q - ms))
+            {
+                method_t md = parse_method (s, ms, q, after);
+                PUSH (mv, nm, cm, md);
+                ms = after;
+            }
+            q = after; /* senao: struct/union aninhada, fica no campo */
+            continue;
+        }
+        q++;
+    }
+    if (ms < end)
+        sb_putn (&fl, s + ms, end - ms);
+
+    /* o que vem entre '}' e ';' (variaveis, alias de typedef) */
+    size_t t = bend;
+    while (s[t] && s[t] != ';')
+    {
+        size_t r = skip_lex (s, t);
+        t = (r != t) ? r : t + 1;
+    }
+    if (is_td && !tag)
+    { /* typedef struct {..} nome;  ->  struct nome {..} */
+        size_t b = bend;
+        while (b < t && !is_idstart (s[b]))
+            b++;
+        size_t e = b;
+        while (e < t && is_id (s[e]))
+            e++;
+        if (e > b)
+            tag = dupn (s + b, e - b);
+    }
+    if (nm && !tag)
+        die ("struct anonima com metodos precisa de nome (tag ou typedef)");
+    if (nm && depth > 0)
+        die ("metodos so podem ser definidos em structs no escopo de arquivo "
+             "(struct '%s')",
+             tag);
+
+    sb_puts (out, "struct");
+    if (tag)
+    {
+        sb_putc (out, ' ');
+        sb_puts (out, tag);
+    }
+    sb_puts (out, " {");
+    sb_putn (out, fl.p, fl.len);
+    sb_putc (out, '}');
+    sb_putn (out, s + bend, t - bend);
+    if (s[t] == ';')
+        sb_putc (out, ';');
+
+    if (nm)
+    {
+        sb_putc (out, '\n');
+        if (nm > 1)
+        { /* prototipos: metodos podem chamar uns aos outros */
+            for (size_t j = 0; j < nm; j++)
+            {
+                sb_putc (out, '\n');
+                emit_sig (out, &mv[j], tag);
+                sb_putc (out, ';');
+            }
+            sb_putc (out, '\n');
+        }
+        for (size_t j = 0; j < nm; j++)
+        {
+            mname_t mn = { tag, mv[j].name };
+            PUSH (mnames, nmnames, cmnames, mn);
+            sb_putc (out, '\n');
+            emit_sig (out, &mv[j], tag);
+            sb_putc (out, '\n');
+            sb_puts (out, mv[j].body);
+            sb_putc (out, '\n');
+        }
+    }
+    free (fl.p);
+    return s[t] ? t + 1 : t;
+}
+
+static char *
+pass1 (const char *s)
+{
+    sb_t out;
+    size_t i = 0;
+
+    sb_init (&out);
+    while (s[i])
+    {
+        size_t r = skip_lex (s, i);
+        if (r != i)
+        {
+            sb_putn (&out, s + i, r - i);
+            i = r;
+            continue;
+        }
+        if (is_idstart (s[i]) || isdigit ((unsigned char)s[i]))
+        {
+            size_t k = i;
+            while (is_id (s[k]))
+                k++;
+            if (k - i == 6 && !memcmp (s + i, "struct", 6))
+                i = do_struct (s, i, k, &out);
+            else
+            {
+                sb_putn (&out, s + i, k - i);
+                i = k;
+            }
+            continue;
+        }
+        if (s[i] == '{')
+            depth++;
+        else if (s[i] == '}')
+            depth--;
+        sb_putc (&out, s[i++]);
+    }
+    return out.p;
+}
+
+/* ---------- passo 2: analise de tipos e reescrita das chamadas ---------- */
+
+typedef struct
+{
+    const char *canon;
+    int ptr;
+    int td;
+} spec_t;
+enum
+{
+    SINK_VAR,
+    SINK_FIELD
+};
+
+static void proc_range (const char *s, size_t i, size_t end, sb_t *out,
+                        int paren);
+static ty_t parse_unary (const char *s, size_t *pi, size_t end, sb_t *out);
+
+/* "ident [*]* ident" seguido de ; = , [ ( :  -> parece declaracao */
+static int
+looks_like_decl (const char *s, size_t k, size_t end)
+{
+    size_t p = skipw (s, k, end);
+    int stars = 0;
+
+    while (p < end && s[p] == '*')
+    {
+        stars++;
+        p = skip_quals (s, skipw (s, p + 1, end), end);
+    }
+    if (p >= end || !is_idstart (s[p]))
+        return 0;
+    size_t e = p;
+    while (is_id (s[e]))
+        e++;
+    if (in_list (s + p, e - p, k_stmt) || in_list (s + p, e - p, k_qual)
+        || in_list (s + p, e - p, k_base))
+        return 0;
+    p = skipw (s, e, end);
+    return p < end && strchr (";=,[(:", s[p]);
+}
+
+static void parse_fields (const char *s, size_t p, size_t end,
+                          const char *owner);
+static void register_declarators (const char *s, size_t p, size_t end,
+                                  const spec_t *ds, int mode,
+                                  const char *owner, int paren);
+
+static int
+parse_declspec (const char *s, size_t *pp, size_t end, int heur, spec_t *ds)
+{
+    size_t p = *pp;
+    int seen = 0;
+
+    ds->canon = NULL;
+    ds->ptr = 0;
+    ds->td = 0;
+    for (;;)
+    {
+        p = skipw (s, p, end);
+        if (p >= end || !is_idstart (s[p]))
+            break;
+        size_t k = p;
+        while (is_id (s[k]))
+            k++;
+        size_t n = k - p;
+        if (word_is (s + p, n, "typedef"))
+        {
+            ds->td = 1;
+            p = k;
+            continue;
+        }
+        if (in_list (s + p, n, k_qual))
+        {
+            p = k;
+            continue;
+        }
+        if (in_list (s + p, n, k_base))
+        {
+            seen = 1;
+            p = k;
+            continue;
+        }
+        if (seen)
+            break;
+        int su = word_is (s + p, n, "struct") || word_is (s + p, n, "union");
+        if (su || word_is (s + p, n, "enum"))
+        {
+            size_t q = skipw (s, k, end);
+            char *tag = NULL;
+            if (q < end && is_idstart (s[q]))
+            {
+                size_t e = q;
+                while (is_id (s[e]))
+                    e++;
+                tag = dupn (s + q, e - q);
+                q = skipw (s, e, end);
+            }
+            if (q < end && s[q] == '{')
+            {
+                size_t be = match_pair (s, q, '{', '}');
+                if (su)
+                {
+                    if (!tag)
+                    {
+                        char buf[32];
+                        snprintf (buf, sizeof buf, "__anon%d", ++anon_n);
+                        tag = dupn (buf, strlen (buf));
+                    }
+                    add_ent (&types, &ntypes, &ctypes, tag, strlen (tag),
+                             (ty_t){ tag, 0 });
+                    parse_fields (s, q + 1, be - 1, tag);
+                }
+                q = be;
+            }
+            ds->canon = su ? tag : NULL;
+            seen = 1;
+            p = q;
+            continue;
+        }
+        ent_t *ty = find_ent (types, ntypes, s + p, n);
+        if (ty && !find_ent (vars, nvars, s + p, n))
+        {
+            ds->canon = ty->t.canon;
+            ds->ptr = ty->t.ptr;
+            seen = 1;
+            p = k;
+            continue;
+        }
+        if (heur && !in_list (s + p, n, k_stmt) && looks_like_decl (s, k, end))
+        {
+            seen = 1;
+            p = k;
+            continue;
+        }
+        break;
+    }
+    if (!seen)
+        return 0;
+    *pp = p;
+    return 1;
+}
+
+static size_t
+skip_init (const char *s, size_t p, size_t end)
+{
+    while (p < end && s[p])
+    {
+        size_t r = skip_lex (s, p);
+        if (r != p)
+        {
+            p = r;
+            continue;
+        }
+        if (s[p] == '(' || s[p] == '[' || s[p] == '{')
+            p = match_any (s, p);
+        else if (s[p] == ',' || s[p] == ';' || s[p] == ')')
+            break;
+        else
+            p++;
+    }
+    return p;
+}
+
+static void
+register_declarators (const char *s, size_t p, size_t end, const spec_t *ds,
+                      int mode, const char *owner, int paren)
+{
+    for (;;)
+    {
+        int ptr = ds->ptr, fnptr = 0, isfn = 0, fnlvl = 0;
+        size_t ns = 0, ne = 0;
+
+        p = skipw (s, p, end);
+        while (p < end && s[p] == '*')
+        {
+            ptr++;
+            p = skip_quals (s, skipw (s, p + 1, end), end);
+        }
+        if (p < end && s[p] == '(')
+        { /* (*fp)(...) */
+            size_t c = match_pair (s, p, '(', ')'), q = p + 1;
+            while (q < c - 1)
+            {
+                if (is_idstart (s[q]))
+                {
+                    ns = q;
+                    while (is_id (s[q]))
+                        q++;
+                    ne = q;
+                }
+                else
+                    q++;
+            }
+            fnptr = 1;
+            p = c;
+        }
+        else if (p < end && is_idstart (s[p]))
+        {
+            ns = p;
+            while (is_id (s[p]))
+                p++;
+            ne = p;
+        }
+        else
+            break;
+        for (;;)
+        {
+            p = skipw (s, p, end);
+            if (p < end && s[p] == '[')
+            {
+                ptr++;
+                p = match_pair (s, p, '[', ']');
+            }
+            else if (p < end && s[p] == '(')
+            {
+                if (!isfn)
+                    fnlvl = ptr;
+                isfn = 1;
+                p = match_pair (s, p, '(', ')');
+            }
+            else
+                break;
+        }
+        if (ne > ns)
+        {
+            ty_t t = { ds->canon, ptr };
+            if (fnptr)
+                t = TY_UNK;
+            if (mode == SINK_FIELD)
+                reg_field (owner, s + ns, ne - ns, t);
+            else if (ds->td)
+                add_ent (&types, &ntypes, &ctypes, s + ns, ne - ns,
+                         isfn ? TY_UNK : t);
+            else if (isfn && !fnptr)
+                add_ent (&fns, &nfns, &cfns, s + ns, ne - ns,
+                         (ty_t){ ds->canon, fnlvl });
+            else
+                add_ent (&vars, &nvars, &cvars, s + ns, ne - ns, t);
+        }
+        p = skipw (s, p, end);
+        if (p < end && s[p] == ':')
+            p = skip_init (s, p + 1, end);
+        if (p < end && s[p] == '=')
+            p = skip_init (s, p + 1, end);
+        p = skipw (s, p, end);
+        if (!paren && p < end && s[p] == ',')
+        {
+            p++;
+            continue;
+        }
+        break;
+    }
+}
+
+static void
+parse_fields (const char *s, size_t p, size_t end, const char *owner)
+{
+    while (p < end)
+    {
+        p = skipw (s, p, end);
+        size_t r = skip_lex (s, p);
+        if (r != p)
+        {
+            p = r;
+            continue;
+        }
+        if (p >= end)
+            break;
+        spec_t ds;
+        size_t q = p;
+        if (parse_declspec (s, &q, end, 1, &ds))
+        {
+            register_declarators (s, q, end, &ds, SINK_FIELD, owner, 0);
+            p = q;
+        }
+        while (p < end && s[p] != ';')
+        {
+            size_t r2 = skip_lex (s, p);
+            if (r2 != p)
+                p = r2;
+            else if (s[p] == '{' || s[p] == '(' || s[p] == '[')
+                p = match_any (s, p);
+            else
+                p++;
+        }
+        if (p < end)
+            p++;
+    }
+}
+
+static int
+try_decl (const char *s, size_t i, size_t end, int paren, size_t *after)
+{
+    spec_t ds;
+    size_t p = i;
+
+    if (!parse_declspec (s, &p, end, !paren, &ds))
+        return 0;
+    *after = p;
+    register_declarators (s, p, end, &ds, SINK_VAR, NULL, paren);
+    return 1;
+}
+
+/* '(' ... ')' de if/for/while/switch, chamadas e parametros de funcao */
+static void
+proc_paren (const char *s, size_t *pj, sb_t *out)
+{
+    size_t j = *pj, close = match_pair (s, j, '(', ')');
+    size_t mark = nvars;
+
+    sb_putc (out, '(');
+    proc_range (s, j + 1, close - 1, out, 1);
+    sb_putc (out, ')');
+    if (s[skip_ws (s, close)] == '{')
+        pend = (long)mark;
+    else if (depth == 0)
+        nvars = mark; /* parametros de prototipo */
+    *pj = close;
+}
+
+/* sufixos: [..]  (..)  .campo  ->campo  .metodo(..)  ++ -- */
+static ty_t
+chain (const char *s, size_t *pi, size_t end, sb_t *cur, ty_t t, int is_fn)
+{
+    size_t i = *pi;
+
+    for (;;)
+    {
+        size_t j = skipw (s, i, end);
+        if (j >= end)
+            break;
+        char c = s[j];
+        if (c == '[')
+        {
+            size_t cl = match_pair (s, j, '[', ']');
+            sb_putn (cur, s + i, j - i);
+            sb_putc (cur, '[');
+            proc_range (s, j + 1, cl - 1, cur, 1);
+            sb_putc (cur, ']');
+            i = cl;
+            if (t.canon)
+            {
+                if (t.ptr > 0)
+                    t.ptr--;
+                else
+                    t = TY_UNK;
+            }
+            is_fn = 0;
+        }
+        else if (c == '(')
+        {
+            size_t jj = j;
+            sb_putn (cur, s + i, j - i);
+            proc_paren (s, &jj, cur);
+            i = jj;
+            if (!is_fn)
+                t = TY_UNK;
+            is_fn = 0;
+        }
+        else if ((c == '.' && s[j + 1] != '.'
+                  && !isdigit ((unsigned char)s[j + 1]))
+                 || (c == '-' && s[j + 1] == '>'))
+        {
+            size_t k = skipw (s, j + (c == '-' ? 2 : 1), end);
+            if (k >= end || !is_idstart (s[k]))
+                break;
+            size_t e2 = k;
+            while (is_id (s[e2]))
+                e2++;
+            size_t l = skipw (s, e2, end);
+            if (l < end && s[l] == '(' && t.canon
+                && is_method (t.canon, s + k, e2 - k))
+            {
+                size_t cl = match_pair (s, l, '(', ')');
+                size_t a = skipw (s, l + 1, cl - 1);
+                sb_t nw, fname;
+                sb_init (&nw);
+                sb_init (&fname);
+                sb_putc (&fname, '_');
+                sb_puts (&fname, t.canon);
+                sb_putc (&fname, '_');
+                sb_putn (&fname, s + k, e2 - k);
+                sb_puts (&nw, fname.p);
+                sb_putc (&nw, '(');
+                if (t.ptr == 0)
+                    sb_putc (&nw, '&');
+                sb_putn (&nw, cur->p, cur->len);
+                if (a < cl - 1)
+                {
+                    sb_puts (&nw, ", ");
+                    proc_range (s, a, cl - 1, &nw, 1);
+                }
+                sb_putc (&nw, ')');
+                cur->len = 0;
+                cur->p[0] = 0;
+                sb_putn (cur, nw.p, nw.len);
+                ent_t *f = find_ent (fns, nfns, fname.p, fname.len);
+                t = f ? f->t : TY_UNK;
+                i = cl;
+                free (nw.p);
+                free (fname.p);
+            }
+            else
+            {
+                sb_putn (cur, s + i, e2 - i);
+                t = t.canon ? find_field (t.canon, s + k, e2 - k) : TY_UNK;
+                i = e2;
+            }
+            is_fn = 0;
+        }
+        else if ((c == '+' || c == '-') && s[j + 1] == c)
+        {
+            sb_putn (cur, s + i, j + 2 - i);
+            i = j + 2;
+        }
+        else
+            break;
+    }
+    *pi = i;
+    return t;
+}
+
+static ty_t
+parse_unary (const char *s, size_t *pi, size_t end, sb_t *out)
+{
+    size_t i = skipw (s, *pi, end);
+    ty_t t = TY_UNK;
+    sb_t cur;
+    int is_fn = 0;
+    char c;
+
+    sb_putn (out, s + *pi, i - *pi);
+    *pi = i;
+    if (i >= end)
+        return t;
+    c = s[i];
+
+    if (c == '*' || (c == '&' && s[i + 1] != '&'))
+    {
+        sb_putc (out, c);
+        i++;
+        t = parse_unary (s, &i, end, out);
+        *pi = i;
+        if (t.canon)
+        {
+            t.ptr += (c == '&') ? 1 : -1;
+            if (t.ptr < 0)
+                t = TY_UNK;
+        }
+        return t;
+    }
+    if (c == '!' || c == '~' || c == '-' || c == '+')
+    {
+        sb_putc (out, c);
+        i++;
+        if ((c == '-' || c == '+') && s[i] == c)
+        {
+            sb_putc (out, c);
+            i++;
+        }
+        parse_unary (s, &i, end, out);
+        *pi = i;
+        return TY_UNK;
+    }
+
+    sb_init (&cur);
+    if (c == '(')
+    {
+        size_t close = match_pair (s, i, '(', ')'), p = i + 1, ie = close - 1;
+        spec_t ds;
+
+        if (parse_declspec (s, &p, ie, 0, &ds))
+        { /* cast? */
+            p = skipw (s, p, ie);
+            while (p < ie && s[p] == '*')
+            {
+                ds.ptr++;
+                p = skip_quals (s, skipw (s, p + 1, ie), ie);
+            }
+            p = skipw (s, p, ie);
+            if (p >= ie)
+            {
+                sb_putn (out, s + i, close - i);
+                i = close;
+                t.canon = ds.canon;
+                t.ptr = ds.ptr;
+                size_t q = skipw (s, i, end);
+                if (q < end && (is_id (s[q]) || strchr ("(*&!~-+", s[q])))
+                    parse_unary (s, &i, end, out);
+                *pi = i;
+                free (cur.p);
+                return t;
+            }
+        }
+        /* (expressao) */
+        size_t q = i + 1;
+        sb_putc (&cur, '(');
+        t = parse_unary (s, &q, ie, &cur);
+        if (skipw (s, q, ie) >= ie)
+            sb_putn (&cur, s + q, ie - q);
+        else
+        {
+            proc_range (s, q, ie, &cur, 1);
+            t = TY_UNK;
+        }
+        sb_putc (&cur, ')');
+        i = close;
+    }
+    else if (is_idstart (c))
+    {
+        size_t k = i;
+        while (is_id (s[k]))
+            k++;
+        sb_putn (&cur, s + i, k - i);
+        ent_t *v = find_ent (vars, nvars, s + i, k - i);
+        if (v)
+            t = v->t;
+        else if ((v = find_ent (fns, nfns, s + i, k - i)))
+        {
+            t = v->t;
+            is_fn = 1;
+        }
+        i = k;
+    }
+    else
+    {
+        size_t r = skip_lex (s, i);
+        if (r == i)
+        {
+            r = i + 1;
+            if (isdigit ((unsigned char)c))
+                while (is_id (s[r]) || s[r] == '.')
+                    r++;
+        }
+        sb_putn (out, s + i, r - i);
+        *pi = r;
+        free (cur.p);
+        return TY_UNK;
+    }
+
+    t = chain (s, &i, end, &cur, t, is_fn);
+    sb_putn (out, cur.p, cur.len);
+    free (cur.p);
+    *pi = i;
+    return t;
+}
+
+static void
+proc_range (const char *s, size_t i, size_t end, sb_t *out, int paren)
+{
+    int decl_ok = 1, raw = 0;
+
+    while (i < end)
+    {
+        size_t r = skip_lex (s, i);
+        if (r != i)
+        {
+            sb_putn (out, s + i, r - i);
+            if (s[i] == '#')
+                decl_ok = 1;
+            else if (s[i] != '/')
+                decl_ok = 0;
+            i = r;
+            continue;
+        }
+        char c = s[i];
+        if (isspace ((unsigned char)c))
+        {
+            sb_putc (out, c);
+            i++;
+            continue;
+        }
+        if (c == '{')
+        {
+            scope_push ();
+            depth++;
+            decl_ok = 1;
+        }
+        else if (c == '}')
+        {
+            scope_pop ();
+            depth--;
+            decl_ok = 1;
+        }
+        else if (c == ';')
+        {
+            decl_ok = 1;
+        }
+        else if (c == ',')
+        {
+            decl_ok = paren;
+        }
+        else if (c == '(')
+        {
+            parse_unary (s, &i, end, out);
+            decl_ok = 0;
+            raw = 0;
+            continue;
+        }
+        else if (is_idstart (c))
+        {
+            size_t k = i;
+            while (is_id (s[k]))
+                k++;
+            size_t n = k - i;
+            if (raw)
+            {
+                raw = 0;
+                sb_putn (out, s + i, n);
+                i = k;
+                continue;
+            }
+            if (word_is (s + i, n, "if") || word_is (s + i, n, "for")
+                || word_is (s + i, n, "while") || word_is (s + i, n, "switch"))
+            {
+                size_t j = skipw (s, k, end);
+                sb_putn (out, s + i, j - i);
+                if (j < end && s[j] == '(')
+                    proc_paren (s, &j, out);
+                i = j;
+                decl_ok = 0;
+                continue;
+            }
+            if (word_is (s + i, n, "else") || word_is (s + i, n, "do"))
+            {
+                sb_putn (out, s + i, n);
+                i = k;
+                decl_ok = 1;
+                continue;
+            }
+            if (in_list (s + i, n, k_stmt))
+            {
+                sb_putn (out, s + i, n);
+                i = k;
+                decl_ok = 0;
+                continue;
+            }
+            size_t after;
+            if (decl_ok && try_decl (s, i, end, paren, &after))
+            {
+                sb_putn (out, s + i, after - i);
+                i = after;
+                decl_ok = 0;
+                continue;
+            }
+            parse_unary (s, &i, end, out);
+            decl_ok = 0;
+            continue;
+        }
+        else if (isdigit ((unsigned char)c))
+        {
+            size_t k = i;
+            while (is_id (s[k]) || s[k] == '.')
+                k++;
+            sb_putn (out, s + i, k - i);
+            i = k;
+            decl_ok = 0;
+            continue;
+        }
+        else
+        {
+            decl_ok = 0;
+            if ((c == '.' && !isdigit ((unsigned char)s[i + 1]))
+                || (c == '-' && s[i + 1] == '>'))
+            {
+                raw = 1;
+                if (c == '-')
+                {
+                    sb_putc (out, c);
+                    i++;
+                    c = s[i];
+                }
+            }
+        }
+        sb_putc (out, c);
+        i++;
+    }
+}
+
+static char *
+pass2 (const char *s)
+{
+    sb_t out;
+
+    for (size_t i = 0; k_std[i]; i++)
+        add_ent (&types, &ntypes, &ctypes, k_std[i], strlen (k_std[i]),
+                 TY_UNK);
+    sb_init (&out);
+    proc_range (s, 0, strlen (s), &out, 0);
+    return out.p;
+}
+
+/* ---------- main ---------- */
+
+static char *
+read_all (FILE *f)
+{
+    size_t len = 0, cap = 4096, n;
+    char *buf = xrealloc (NULL, cap);
+
+    while ((n = fread (buf + len, 1, cap - len - 1, f)) > 0)
+    {
+        len += n;
+        if (len + 1 >= cap)
+        {
+            cap *= 2;
+            buf = xrealloc (buf, cap);
+        }
+    }
+    buf[len] = 0;
+    return buf;
+}
+
+int
+main (int argc, char **argv)
+{
+    FILE *in = stdin, *outf = stdout;
+
+    if (argc > 1 && strcmp (argv[1], "-") && !(in = fopen (argv[1], "rb")))
+        die ("nao consegui abrir '%s'", argv[1]);
+    if (argc > 2 && !(outf = fopen (argv[2], "wb")))
+        die ("nao consegui criar '%s'", argv[2]);
+
+    char *src = read_all (in);
+    char *p1 = pass1 (src);
+    char *p2 = pass2 (p1);
+
+    fputs (p2, outf);
+    if (outf != stdout)
+        fclose (outf);
+    return 0;
+}

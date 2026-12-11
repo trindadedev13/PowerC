@@ -1,0 +1,1397 @@
+/*
+ * clambda: pre-processador de C com lambdas e captura de variaveis.
+ *
+ * Declaracao de tipos:
+ *   #lambda  <ret> <Nome>(<params>);   ponteiro de funcao simples (sem
+ * captura)
+ *                                      -> typedef <ret> (*Nome)(<params>);
+ *   #closure <ret> <Nome>(<params>);   closure = { fn, env } (aceita captura)
+ *                                      -> typedef struct { <ret> (*fn)(void *,
+ * ...); void *env; } Nome;
+ *
+ * Expressao lambda:
+ *   @lambda(<params>){ ... }
+ *   @lambda[<capturas>](<params>){ ... }
+ *   @lambda[<capturas>] <ret> (<params>){ ... }      (ret explicito, opcional)
+ *
+ * Capturas (separadas por virgula), como em C++:
+ *   nome          por valor (a closure guarda a sua propria copia)
+ *   &nome         por referencia (a closure guarda um ponteiro)
+ *   tipo nome     tipo explicito, quando a inferencia falha  (&tipo nome
+ * tambem)
+ *
+ * Chamadas a variaveis de tipo #closure sao reescritas automaticamente:
+ *   f(a, b)  ->  f.fn(f.env, a, b)
+ *
+ * Compilar: cc -O2 -o clambda clambda.c
+ * Usar:     ./clambda in.c [out.c]
+ */
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAXT 64
+#define MAXF 256
+#define MAXP 16
+#define MAXV 512
+#define MAXC 32
+#define MAXE 32
+
+typedef struct
+{
+    char *name, *ret;
+    int closure;
+} Type;
+
+typedef struct
+{
+    char *name;
+    char *ptypes[MAXP];
+    int np;
+} Func;
+
+typedef struct
+{
+    char *name;
+    Type *type;
+} Var;
+
+typedef struct
+{
+    char *d;
+    size_t n, cap;
+} Buf;
+
+typedef struct
+{
+    size_t start, cap_s, cap_e, ret_s, ret_e, par_s, par_e, body_s, body_e;
+    int has_caps, has_ret;
+} Lam;
+
+typedef struct
+{
+    int byref;
+    char *name;
+    char *type;
+} Cap;
+
+static Type types[MAXT];
+static int ntypes;
+static Func funcs[MAXF];
+static int nfuncs;
+static Var vars[MAXV];
+static int nvars;
+
+/* ---------- utilitarios ---------- */
+
+static void
+die (const char *m)
+{
+    fprintf (stderr, "erro: %s\n", m);
+    exit (1);
+}
+
+static int
+isid (char c)
+{
+    return isalnum ((unsigned char)c) || c == '_';
+}
+static int
+isws (char c)
+{
+    return isspace ((unsigned char)c);
+}
+
+static char *
+dupn (const char *s, size_t n)
+{
+    char *r = malloc (n + 1);
+    if (!r)
+        die ("sem memoria");
+    memcpy (r, s, n);
+    r[n] = 0;
+    return r;
+}
+
+static char *
+trimdup (const char *s, size_t n)
+{
+    while (n && isws (*s))
+    {
+        s++;
+        n--;
+    }
+    while (n && isws (s[n - 1]))
+        n--;
+    return dupn (s, n);
+}
+
+static char *
+xvasprintf (const char *fmt, va_list ap)
+{
+    va_list ap2;
+    va_copy (ap2, ap);
+    int n = vsnprintf (NULL, 0, fmt, ap);
+    char *r = malloc ((size_t)n + 1);
+    if (!r)
+        die ("sem memoria");
+    vsnprintf (r, (size_t)n + 1, fmt, ap2);
+    va_end (ap2);
+    return r;
+}
+
+static char *
+xasprintf (const char *fmt, ...)
+{
+    va_list ap;
+    va_start (ap, fmt);
+    char *r = xvasprintf (fmt, ap);
+    va_end (ap);
+    return r;
+}
+
+static void
+buf_addn (Buf *b, const char *s, size_t n)
+{
+    if (b->n + n + 1 > b->cap)
+    {
+        b->cap = (b->n + n + 1) * 2;
+        b->d = realloc (b->d, b->cap);
+        if (!b->d)
+            die ("sem memoria");
+    }
+    memcpy (b->d + b->n, s, n);
+    b->n += n;
+    b->d[b->n] = 0;
+}
+
+static void
+buf_add (Buf *b, const char *s)
+{
+    buf_addn (b, s, strlen (s));
+}
+
+static void
+buf_addf (Buf *b, const char *fmt, ...)
+{
+    va_list ap;
+    va_start (ap, fmt);
+    char *t = xvasprintf (fmt, ap);
+    va_end (ap);
+    buf_add (b, t);
+    free (t);
+}
+
+static char *
+buf_take (Buf *b)
+{
+    return b->d ? b->d : strdup ("");
+}
+
+/* ---------- lexico basico ---------- */
+
+/* Se s[i] comeca string/char/comentario, devolve indice logo apos; senao i. */
+static size_t
+skip (const char *s, size_t i)
+{
+    char c = s[i];
+    if (c == '"' || c == '\'')
+    {
+        size_t j = i + 1;
+        while (s[j] && s[j] != c)
+        {
+            if (s[j] == '\\' && s[j + 1])
+                j++;
+            j++;
+        }
+        return s[j] ? j + 1 : j;
+    }
+    if (c == '/' && s[i + 1] == '/')
+    {
+        while (s[i] && s[i] != '\n')
+            i++;
+        return i;
+    }
+    if (c == '/' && s[i + 1] == '*')
+    {
+        i += 2;
+        while (s[i] && !(s[i] == '*' && s[i + 1] == '/'))
+            i++;
+        return s[i] ? i + 2 : i;
+    }
+    return i;
+}
+
+/* s[i] e '(' ou '{': devolve o indice do fecho correspondente. */
+static size_t
+match_close (const char *s, size_t i)
+{
+    char o = s[i], c = (o == '(') ? ')' : '}';
+    int depth = 0;
+    while (s[i])
+    {
+        size_t j = skip (s, i);
+        if (j != i)
+        {
+            i = j;
+            continue;
+        }
+        if (s[i] == o)
+            depth++;
+        else if (s[i] == c && --depth == 0)
+            return i;
+        i++;
+    }
+    die ("delimitador sem fecho");
+    return 0;
+}
+
+static int
+line_start_p (const char *s, size_t i)
+{
+    while (i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t'))
+        i--;
+    return i == 0 || s[i - 1] == '\n';
+}
+
+/* Inicio da declaracao de topo que contem idx. */
+static size_t
+top_level_start (const char *s, size_t idx)
+{
+    int depth = 0;
+    size_t pos = 0, i = 0, line_start = 0;
+    while (i < idx && s[i])
+    {
+        size_t j = skip (s, i);
+        if (j != i)
+        {
+            i = j;
+            continue;
+        }
+        char c = s[i];
+        if (c == '{')
+            depth++;
+        else if (c == '}')
+        {
+            if (--depth == 0)
+                pos = i + 1;
+        }
+        else if (c == ';' && depth == 0)
+            pos = i + 1;
+        else if (c == '\n')
+        {
+            size_t p = line_start;
+            while (p < i && isws (s[p]))
+                p++;
+            if (depth == 0 && s[p] == '#')
+                pos = i + 1;
+            line_start = i + 1;
+        }
+        i++;
+    }
+    return pos;
+}
+
+static int
+is_stmt_kw (const char *w, size_t n)
+{
+    static const char *kw[]
+        = { "return", "else",     "goto",   "case",    "default",
+            "break",  "continue", "do",     "typedef", "if",
+            "while",  "for",      "switch", "sizeof",  NULL };
+    for (int i = 0; kw[i]; i++)
+        if (strlen (kw[i]) == n && !strncmp (kw[i], w, n))
+            return 1;
+    return 0;
+}
+
+/* ---------- tabelas ---------- */
+
+static Type *
+find_type (const char *name, size_t len)
+{
+    for (int i = 0; i < ntypes; i++)
+        if (strlen (types[i].name) == len
+            && !strncmp (types[i].name, name, len))
+            return &types[i];
+    return NULL;
+}
+
+static Func *
+find_func (const char *name, size_t len)
+{
+    for (int i = 0; i < nfuncs; i++)
+        if (strlen (funcs[i].name) == len
+            && !strncmp (funcs[i].name, name, len))
+            return &funcs[i];
+    return NULL;
+}
+
+static Var *
+find_var (const char *name, size_t len)
+{
+    for (int i = 0; i < nvars; i++)
+        if (strlen (vars[i].name) == len && !strncmp (vars[i].name, name, len))
+            return &vars[i];
+    return NULL;
+}
+
+/* "useLambda l" -> "useLambda"; "int *p" -> "int *" */
+static char *
+param_type (const char *p, size_t n)
+{
+    char *t = trimdup (p, n);
+    size_t len = strlen (t), q = len;
+    while (q > 0 && isid (t[q - 1]))
+        q--;
+    if (q == 0 || q == len)
+        return t;
+    char *r = trimdup (t, q);
+    free (t);
+    return r;
+}
+
+/* Regista prototipos/definicoes de funcoes de topo. */
+static void
+collect_funcs (const char *s)
+{
+    size_t i = 0;
+    int depth = 0, bol = 1;
+    while (s[i])
+    {
+        size_t j = skip (s, i);
+        if (j != i)
+        {
+            i = j;
+            bol = 0;
+            continue;
+        }
+        char c = s[i];
+        if (c == '\n')
+        {
+            bol = 1;
+            i++;
+            continue;
+        }
+        if (isws (c))
+        {
+            i++;
+            continue;
+        }
+        if (bol && c == '#')
+        {
+            while (s[i] && s[i] != '\n')
+                i++;
+            continue;
+        }
+        bol = 0;
+        if (c == '{')
+            depth++;
+        else if (c == '}')
+            depth--;
+        else if (depth == 0 && (isalpha ((unsigned char)c) || c == '_'))
+        {
+            size_t st = i;
+            while (isid (s[i]))
+                i++;
+            size_t k = i;
+            while (isws (s[k]))
+                k++;
+            if (s[k] == '(' && !is_stmt_kw (s + st, i - st) && nfuncs < MAXF)
+            {
+                size_t e = match_close (s, k);
+                size_t m = e + 1;
+                while (isws (s[m]))
+                    m++;
+                if (s[m] == '{' || s[m] == ';')
+                {
+                    Func *f = &funcs[nfuncs++];
+                    f->name = dupn (s + st, i - st);
+                    f->np = 0;
+                    size_t a = k + 1;
+                    int pd = 0;
+                    for (size_t x = k + 1; x <= e; x++)
+                    {
+                        if (s[x] == '(')
+                            pd++;
+                        else if (s[x] == ')' && x != e)
+                            pd--;
+                        if ((s[x] == ',' && pd == 0) || x == e)
+                        {
+                            char *t = trimdup (s + a, x - a);
+                            if (*t && f->np < MAXP)
+                                f->ptypes[f->np++] = param_type (s + a, x - a);
+                            free (t);
+                            a = x + 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+}
+
+/* Variaveis declaradas com um tipo #lambda/#closure ("Tipo nome" seguido de =
+ * ; , ) [). */
+static void
+collect_vars (const char *s)
+{
+    size_t i = 0;
+    int bol = 1;
+    const char *pw = NULL;
+    size_t pl = 0;
+    while (s[i])
+    {
+        size_t j = skip (s, i);
+        if (j != i)
+        {
+            i = j;
+            bol = 0;
+            pw = NULL;
+            continue;
+        }
+        char c = s[i];
+        if (c == '\n')
+        {
+            bol = 1;
+            i++;
+            continue;
+        }
+        if (isws (c))
+        {
+            i++;
+            continue;
+        }
+        if (bol && c == '#')
+        {
+            while (s[i] && s[i] != '\n')
+                i++;
+            pw = NULL;
+            continue;
+        }
+        bol = 0;
+        if (isid (c))
+        {
+            size_t st = i;
+            while (isid (s[i]))
+                i++;
+            if (pw)
+            {
+                Type *t = find_type (pw, pl);
+                size_t k = i;
+                while (isws (s[k]))
+                    k++;
+                if (t && !is_stmt_kw (s + st, i - st) && s[k]
+                    && strchr ("=;,)[", s[k]) && nvars < MAXV
+                    && !find_var (s + st, i - st))
+                {
+                    vars[nvars].name = dupn (s + st, i - st);
+                    vars[nvars].type = t;
+                    nvars++;
+                }
+            }
+            pw = s + st;
+            pl = i - st;
+            continue;
+        }
+        pw = NULL;
+        i++;
+    }
+}
+
+/* ---------- parsing de @lambda ---------- */
+
+static void
+parse_lambda (const char *s, size_t p, Lam *L)
+{
+    memset (L, 0, sizeof *L);
+    L->start = p;
+    size_t i = p + 7;
+    while (isws (s[i]))
+        i++;
+    if (s[i] == '[')
+    {
+        size_t j = i + 1;
+        int d = 1;
+        while (s[j] && d)
+        {
+            if (s[j] == '[')
+                d++;
+            else if (s[j] == ']')
+                d--;
+            j++;
+        }
+        if (d)
+            die ("@lambda: ']' em falta");
+        L->has_caps = 1;
+        L->cap_s = i + 1;
+        L->cap_e = j - 1;
+        i = j;
+        while (isws (s[i]))
+            i++;
+    }
+    if (s[i] != '(')
+    {
+        const char *po = strchr (s + i, '(');
+        if (!po)
+            die ("@lambda mal formado");
+        L->has_ret = 1;
+        L->ret_s = i;
+        L->ret_e = (size_t)(po - s);
+        i = L->ret_e;
+    }
+    L->par_s = i + 1;
+    L->par_e = match_close (s, i);
+    size_t b = L->par_e + 1;
+    while (isws (s[b]))
+        b++;
+    if (s[b] != '{')
+        die ("@lambda sem corpo");
+    L->body_s = b;
+    L->body_e = match_close (s, b);
+}
+
+static int
+parse_caps (const char *s, const Lam *L, Cap *caps)
+{
+    int n = 0;
+    if (!L->has_caps)
+        return 0;
+    size_t a = L->cap_s, e = L->cap_e;
+    for (size_t x = a; x <= e; x++)
+    {
+        if (x < e && s[x] != ',')
+            continue;
+        char *t = trimdup (s + a, x - a);
+        a = x + 1;
+        if (!*t)
+        {
+            free (t);
+            continue;
+        }
+        if (n >= MAXC)
+            die ("demasiadas capturas");
+        Cap *c = &caps[n++];
+        char *r = t;
+        c->byref = 0;
+        if (*r == '&')
+        {
+            c->byref = 1;
+            r++;
+            while (isws (*r))
+                r++;
+        }
+        size_t len = strlen (r), q = len;
+        while (q > 0 && isid (r[q - 1]))
+            q--;
+        if (q == len)
+            die ("captura invalida");
+        c->name = strdup (r + q);
+        c->type = q ? trimdup (r, q) : NULL;
+        free (t);
+    }
+    return n;
+}
+
+/* ---------- inferencia de tipos de variaveis ---------- */
+
+/* Copia de p[0..n) com comentarios trocados por espacos. */
+static char *
+clean_piece (const char *p, size_t n)
+{
+    char *t = dupn (p, n);
+    size_t i = 0;
+    while (t[i])
+    {
+        size_t j = skip (t, i);
+        if (j != i)
+        {
+            if (t[i] == '/')
+                memset (t + i, ' ', j - i);
+            i = j;
+        }
+        else
+            i++;
+    }
+    return t;
+}
+
+static char *
+strip_storage (const char *t)
+{
+    static const char *sc[]
+        = { "static", "register", "auto", "extern", "_Thread_local", NULL };
+    Buf b = { 0 };
+    size_t i = 0;
+    while (t[i])
+    {
+        if (isid (t[i]))
+        {
+            size_t st = i;
+            while (isid (t[i]))
+                i++;
+            int drop = 0;
+            for (int k = 0; sc[k]; k++)
+                if (strlen (sc[k]) == i - st
+                    && !strncmp (sc[k], t + st, i - st))
+                    drop = 1;
+            if (drop)
+            {
+                while (isws (t[i]))
+                    i++;
+            }
+            else
+                buf_addn (&b, t + st, i - st);
+        }
+        else
+        {
+            buf_addn (&b, t + i, 1);
+            i++;
+        }
+    }
+    char *r = trimdup (buf_take (&b), b.n);
+    free (b.d);
+    return r;
+}
+
+/* O trecho p[0..n) e uma declaracao que declara `name`? Devolve o tipo
+ * (malloc) ou NULL. */
+static char *
+decl_in_piece (const char *pp, size_t n, const char *name)
+{
+    char *p = clean_piece (pp, n);
+    char *base = NULL, *res = NULL;
+    size_t a = 0;
+    int depth = 0, first = 1, ok = 1;
+    for (size_t x = 0; x <= n && ok; x++)
+    {
+        if (x < n)
+        {
+            char c = p[x];
+            if (c == '(' || c == '[' || c == '{')
+                depth++;
+            else if (c == ')' || c == ']' || c == '}')
+                depth--;
+            if (!(c == ',' && depth == 0))
+                continue;
+        }
+        size_t e = a;
+        while (e < x && p[e] != '=')
+            e++;
+        if (e + 1 < x && p[e + 1] == '=')
+        {
+            ok = 0;
+            break;
+        }
+        size_t hs = a, he = e;
+        while (hs < he && isws (p[hs]))
+            hs++;
+        while (he > hs && isws (p[he - 1]))
+            he--;
+        if (he == hs)
+        {
+            ok = 0;
+            break;
+        }
+        for (size_t q = hs; q < he; q++)
+            if (!isid (p[q]) && !isws (p[q]) && p[q] != '*')
+            {
+                ok = 0;
+                break;
+            }
+        if (!ok)
+            break;
+        size_t ne = he, ns = he;
+        while (ns > hs && isid (p[ns - 1]))
+            ns--;
+        if (ns == ne)
+        {
+            ok = 0;
+            break;
+        }
+        size_t te = ns;
+        while (te > hs && isws (p[te - 1]))
+            te--;
+        size_t ss = te;
+        while (ss > hs && (p[ss - 1] == '*' || isws (p[ss - 1])))
+            ss--;
+        if (first)
+        {
+            if (ss == hs)
+            {
+                ok = 0;
+                break;
+            }
+            size_t w = hs;
+            while (w < ss && isid (p[w]))
+                w++;
+            if (!(isalpha ((unsigned char)p[hs]) || p[hs] == '_')
+                || is_stmt_kw (p + hs, w - hs))
+            {
+                ok = 0;
+                break;
+            }
+            base = trimdup (p + hs, ss - hs);
+            first = 0;
+        }
+        else if (ss != hs)
+        {
+            ok = 0;
+            break;
+        }
+        if (strlen (name) == ne - ns && !strncmp (p + ns, name, ne - ns))
+        {
+            int stars = 0;
+            for (size_t q = ss; q < te; q++)
+                if (p[q] == '*')
+                    stars++;
+            Buf b = { 0 };
+            buf_add (&b, base);
+            if (stars)
+            {
+                buf_add (&b, " ");
+                for (int k = 0; k < stars; k++)
+                    buf_add (&b, "*");
+            }
+            res = strip_storage (buf_take (&b));
+            free (b.d);
+            break;
+        }
+        a = x + 1;
+    }
+    free (base);
+    free (p);
+    return res;
+}
+
+/* Ultima declaracao de `name` nas instrucoes de s[from..to). */
+static char *
+find_decl_in_range (const char *s, size_t from, size_t to, const char *name)
+{
+    char *res = NULL;
+    size_t ps = from, i = from;
+    while (i < to && s[i])
+    {
+        size_t j = skip (s, i);
+        if (j != i)
+        {
+            i = j;
+            continue;
+        }
+        if (s[i] == '@' && !strncmp (s + i, "@lambda", 7))
+        {
+            Lam L;
+            parse_lambda (s, i, &L);
+            i = L.body_e + 1;
+            continue;
+        }
+        if (s[i] == '#' && line_start_p (s, i))
+        {
+            while (s[i] && s[i] != '\n')
+                i++;
+            ps = i;
+            continue;
+        }
+        char c = s[i];
+        if (c == ';' || c == '{' || c == '}')
+        {
+            char *t = decl_in_piece (s + ps, i - ps, name);
+            if (t)
+            {
+                free (res);
+                res = t;
+            }
+            ps = i + 1;
+        }
+        i++;
+    }
+    return res;
+}
+
+static char *
+params_lookup (const char *p, size_t n, const char *name)
+{
+    size_t a = 0;
+    int d = 0;
+    for (size_t x = 0; x <= n; x++)
+    {
+        if (x < n)
+        {
+            if (p[x] == '(' || p[x] == '[')
+                d++;
+            else if (p[x] == ')' || p[x] == ']')
+                d--;
+            if (!(p[x] == ',' && d == 0))
+                continue;
+        }
+        char *t = decl_in_piece (p + a, x - a, name);
+        if (t)
+            return t;
+        a = x + 1;
+    }
+    return NULL;
+}
+
+/* Tipo da variavel `name` visivel no ponto idx (dentro de lambdas e da funcao
+ * envolvente). */
+static char *
+infer_decl_type (const char *s, const char *name, size_t idx)
+{
+    Lam enc[MAXE];
+    int ne = 0;
+    for (const char *q = s;
+         (q = strstr (q, "@lambda")) && (size_t)(q - s) < idx; q++)
+    {
+        Lam L;
+        parse_lambda (s, (size_t)(q - s), &L);
+        if (L.body_s < idx && idx < L.body_e && ne < MAXE)
+            enc[ne++] = L;
+    }
+    size_t cur_end = idx;
+    for (int k = ne - 1; k >= 0; k--)
+    {
+        Lam *L = &enc[k];
+        char *t = find_decl_in_range (s, L->body_s + 1, cur_end, name);
+        if (t)
+            return t;
+        t = params_lookup (s + L->par_s, L->par_e - L->par_s, name);
+        if (t)
+            return t;
+        Cap caps[MAXC];
+        int nc = parse_caps (s, L, caps);
+        for (int c = 0; c < nc; c++)
+            if (!strcmp (caps[c].name, name))
+                return caps[c].type ? strdup (caps[c].type)
+                                    : infer_decl_type (s, name, L->start);
+        cur_end = L->start;
+    }
+    size_t at = top_level_start (s, cur_end);
+    size_t b = at;
+    while (s[b] && s[b] != '{')
+        b++;
+    if (b >= cur_end)
+        return NULL;
+    char *t = find_decl_in_range (s, b + 1, cur_end, name);
+    if (t)
+        return t;
+    const char *po = memchr (s + at, '(', b - at);
+    if (po)
+    {
+        size_t pe = match_close (s, (size_t)(po - s));
+        return params_lookup (po + 1, pe - (size_t)(po - s) - 1, name);
+    }
+    return NULL;
+}
+
+/* Tipo #lambda/#closure esperado no ponto idx (argumento, inicializacao ou
+ * atribuicao). */
+static Type *
+infer_target (const char *s, size_t idx)
+{
+    long j = (long)idx - 1;
+    int depth = 0, commas = 0;
+    while (j >= 0)
+    {
+        char ch = s[j];
+        if (ch == ')' || ch == ']' || ch == '}')
+            depth++;
+        else if (ch == '(' || ch == '[' || ch == '{')
+        {
+            if (!depth)
+                break;
+            depth--;
+        }
+        else if (ch == ',' && !depth)
+            commas++;
+        j--;
+    }
+    if (j >= 0 && s[j] == '(')
+    {
+        long e = j;
+        while (e > 0 && isws (s[e - 1]))
+            e--;
+        long st = e;
+        while (st > 0 && isid (s[st - 1]))
+            st--;
+        if (st < e)
+        {
+            Func *f = find_func (s + st, (size_t)(e - st));
+            if (f && commas < f->np)
+            {
+                Type *t = find_type (f->ptypes[commas],
+                                     strlen (f->ptypes[commas]));
+                if (t)
+                    return t;
+            }
+        }
+    }
+    long k = (long)idx;
+    while (k > 0 && isws (s[k - 1]))
+        k--;
+    if (k > 0 && s[k - 1] == '=' && (k < 2 || !strchr ("=!<>", s[k - 2])))
+    {
+        k--;
+        while (k > 0 && isws (s[k - 1]))
+            k--;
+        long ve = k;
+        while (k > 0 && isid (s[k - 1]))
+            k--;
+        long vs = k;
+        while (k > 0 && isws (s[k - 1]))
+            k--;
+        if (k > 0 && isid (s[k - 1]))
+        { /* Tipo x = ... */
+            long te = k;
+            while (k > 0 && isid (s[k - 1]))
+                k--;
+            Type *t = find_type (s + k, (size_t)(te - k));
+            if (t)
+                return t;
+        }
+        else if (ve > vs)
+        { /* x = ... */
+            Var *v = find_var (s + vs, (size_t)(ve - vs));
+            if (v)
+                return v->type;
+        }
+    }
+    return NULL;
+}
+
+/* ---------- transformacoes ---------- */
+
+/* "#lambda ..." / "#closure ..." -> typedef, e regista o tipo. */
+static char *
+expand_decls (const char *src)
+{
+    Buf out = { 0 };
+    const char *p = src;
+    while (*p)
+    {
+        const char *le = strchr (p, '\n');
+        if (!le)
+            le = p + strlen (p);
+        const char *q = p;
+        while (q < le && (*q == ' ' || *q == '\t'))
+            q++;
+        int kind = 0;
+        size_t dl = 0;
+        if (!strncmp (q, "#lambda", 7) && isws (q[7]))
+        {
+            kind = 1;
+            dl = 7;
+        }
+        else if (!strncmp (q, "#closure", 8) && isws (q[8]))
+        {
+            kind = 2;
+            dl = 8;
+        }
+        if (kind)
+        {
+            const char *rest = q + dl;
+            const char *po = memchr (rest, '(', (size_t)(le - rest));
+            const char *pc = NULL;
+            for (const char *x = le; x > rest; x--)
+                if (x[-1] == ')')
+                {
+                    pc = x - 1;
+                    break;
+                }
+            if (!po || !pc || pc < po)
+                die ("#lambda/#closure mal formado");
+            const char *ne = po;
+            while (ne > rest && isws (ne[-1]))
+                ne--;
+            const char *ns = ne;
+            while (ns > rest && isid (ns[-1]))
+                ns--;
+            if (ns == ne)
+                die ("#lambda/#closure sem nome");
+            char *name = dupn (ns, (size_t)(ne - ns));
+            char *ret = trimdup (rest, (size_t)(ns - rest));
+            char *params = trimdup (po + 1, (size_t)(pc - po - 1));
+            if (ntypes >= MAXT)
+                die ("demasiados tipos");
+            types[ntypes].name = name;
+            types[ntypes].ret = ret;
+            types[ntypes].closure = (kind == 2);
+            ntypes++;
+            if (kind == 1)
+            {
+                buf_addf (&out, "typedef %s (*%s)(%s);", ret, name, params);
+            }
+            else
+            {
+                int nop = !*params || !strcmp (params, "void");
+                buf_addf (
+                    &out,
+                    "typedef struct { %s (*fn)(void *%s%s); void *env; } %s;",
+                    ret, nop ? "" : ", ", nop ? "" : params, name);
+            }
+            free (params);
+        }
+        else
+        {
+            buf_addn (&out, p, (size_t)(le - p));
+        }
+        if (*le == '\n')
+        {
+            buf_addn (&out, "\n", 1);
+            p = le + 1;
+        }
+        else
+            p = le;
+    }
+    return buf_take (&out);
+}
+
+/* f(a, b) -> f.fn(f.env, a, b) para variaveis de tipo #closure. */
+static char *
+rewrite_calls (const char *s)
+{
+    Buf b = { 0 };
+    size_t i = 0;
+    int bol = 1;
+    while (s[i])
+    {
+        size_t j = skip (s, i);
+        if (j != i)
+        {
+            buf_addn (&b, s + i, j - i);
+            i = j;
+            bol = 0;
+            continue;
+        }
+        char c = s[i];
+        if (c == '\n')
+        {
+            buf_addn (&b, "\n", 1);
+            i++;
+            bol = 1;
+            continue;
+        }
+        if (isws (c))
+        {
+            buf_addn (&b, s + i, 1);
+            i++;
+            continue;
+        }
+        if (bol && c == '#')
+        {
+            size_t st = i;
+            while (s[i] && s[i] != '\n')
+                i++;
+            buf_addn (&b, s + st, i - st);
+            continue;
+        }
+        bol = 0;
+        if (isid (c))
+        {
+            size_t st = i;
+            while (isid (s[i]))
+                i++;
+            size_t wl = i - st;
+            Var *v = find_var (s + st, wl);
+            if (v && v->type->closure)
+            {
+                size_t k = st;
+                while (k > 0 && isws (s[k - 1]))
+                    k--;
+                int member = (k > 0 && s[k - 1] == '.')
+                             || (k > 1 && s[k - 1] == '>' && s[k - 2] == '-')
+                             || (k > 0 && s[k - 1] == '@');
+                size_t m = i;
+                while (isws (s[m]))
+                    m++;
+                if (!member && s[m] == '(')
+                {
+                    char *w = dupn (s + st, wl);
+                    buf_addf (&b, "%s.fn(%s.env", w, w);
+                    free (w);
+                    size_t m2 = m + 1;
+                    while (isws (s[m2]))
+                        m2++;
+                    if (s[m2] != ')')
+                        buf_add (&b, ", ");
+                    i = m + 1;
+                    continue;
+                }
+            }
+            buf_addn (&b, s + st, wl);
+            continue;
+        }
+        buf_addn (&b, s + i, 1);
+        i++;
+    }
+    return buf_take (&b);
+}
+
+/* Troca o identificador `name` por `repl` (ignora membros, strings e
+ * comentarios). */
+static char *
+subst_ident (const char *s, const char *name, const char *repl)
+{
+    Buf b = { 0 };
+    size_t n = strlen (name), i = 0;
+    while (s[i])
+    {
+        size_t j = skip (s, i);
+        if (j != i)
+        {
+            buf_addn (&b, s + i, j - i);
+            i = j;
+            continue;
+        }
+        if (isid (s[i]))
+        {
+            size_t st = i;
+            while (isid (s[i]))
+                i++;
+            if (i - st == n && !strncmp (s + st, name, n))
+            {
+                size_t k = st;
+                while (k > 0 && isws (s[k - 1]))
+                    k--;
+                int member = (k > 0 && s[k - 1] == '.')
+                             || (k > 1 && s[k - 1] == '>' && s[k - 2] == '-');
+                if (!member)
+                {
+                    buf_add (&b, repl);
+                    continue;
+                }
+            }
+            buf_addn (&b, s + st, i - st);
+            continue;
+        }
+        buf_addn (&b, s + i, 1);
+        i++;
+    }
+    return buf_take (&b);
+}
+
+static void
+check_param_conflicts (const char *params, Cap *caps, int nc)
+{
+    size_t n = strlen (params), a = 0;
+    int d = 0;
+    for (size_t x = 0; x <= n; x++)
+    {
+        if (x < n)
+        {
+            if (params[x] == '(')
+                d++;
+            else if (params[x] == ')')
+                d--;
+            if (!(params[x] == ',' && d == 0))
+                continue;
+        }
+        char *t = trimdup (params + a, x - a);
+        size_t len = strlen (t), q = len;
+        while (q > 0 && isid (t[q - 1]))
+            q--;
+        for (int k = 0; k < nc; k++)
+            if (!strcmp (t + q, caps[k].name))
+            {
+                fprintf (
+                    stderr,
+                    "erro: parametro '%s' tem o mesmo nome de uma captura\n",
+                    caps[k].name);
+                exit (1);
+            }
+        free (t);
+        a = x + 1;
+    }
+}
+
+static char *
+process (const char *src)
+{
+    char *s = expand_decls (src);
+    collect_vars (s);
+    {
+        char *t = rewrite_calls (s);
+        free (s);
+        s = t;
+    }
+    collect_funcs (s);
+    int counter = 0;
+    for (;;)
+    {
+        /* a ultima ocorrencia nao contem outras lambdas dentro */
+        char *last = NULL, *q = s;
+        while ((q = strstr (q, "@lambda")))
+        {
+            last = q;
+            q++;
+        }
+        if (!last)
+            break;
+        size_t idx = (size_t)(last - s);
+
+        Lam L;
+        parse_lambda (s, idx, &L);
+        char *params = trimdup (s + L.par_s, L.par_e - L.par_s);
+        char *body = dupn (s + L.body_s, L.body_e - L.body_s + 1);
+        Cap caps[MAXC];
+        int nc = parse_caps (s, &L, caps);
+        Type *target = infer_target (s, idx);
+        int closure = target && target->closure;
+        if (nc && !closure)
+            die ("capturas exigem um tipo declarado com #closure (nao deu "
+                 "para inferir o tipo alvo da lambda)");
+
+        char *ret
+            = L.has_ret ? trimdup (s + L.ret_s, L.ret_e - L.ret_s) : NULL;
+        if (!ret)
+        {
+            if (target)
+                ret = strdup (target->ret);
+            else
+            {
+                fprintf (stderr,
+                         "aviso: tipo de retorno nao inferido, a usar int\n");
+                ret = strdup ("int");
+            }
+        }
+        for (int k = 0; k < nc; k++)
+        {
+            if (!caps[k].type)
+                caps[k].type = infer_decl_type (s, caps[k].name, idx);
+            if (!caps[k].type)
+            {
+                fprintf (stderr,
+                         "erro: nao consegui inferir o tipo de '%s'; use "
+                         "@lambda[tipo %s]\n",
+                         caps[k].name, caps[k].name);
+                exit (1);
+            }
+        }
+        check_param_conflicts (params, caps, nc);
+
+        int id = ++counter;
+        char *name = xasprintf ("_generated_lambda_%d", id);
+
+        /* substitui as variaveis capturadas dentro do corpo */
+        char *nb = body;
+        for (int k = 0; k < nc; k++)
+        {
+            char *repl = xasprintf (caps[k].byref ? "(*_env->%s)" : "_env->%s",
+                                    caps[k].name);
+            char *t = subst_ident (nb, caps[k].name, repl);
+            free (repl);
+            free (nb);
+            nb = t;
+        }
+
+        Buf fn = { 0 };
+        if (nc)
+        {
+            buf_addf (&fn, "struct _lambda_env_%d {\n", id);
+            for (int k = 0; k < nc; k++)
+                buf_addf (&fn, "    %s %s%s;\n", caps[k].type,
+                          caps[k].byref ? "*" : "", caps[k].name);
+            buf_add (&fn, "};\n\n");
+        }
+        int noparams = !*params || !strcmp (params, "void");
+        if (closure)
+            buf_addf (&fn, "static %s\n%s(void *_env_%s%s)\n", ret, name,
+                      noparams ? "" : ", ", noparams ? "" : params);
+        else
+            buf_addf (&fn, "static %s\n%s(%s)\n", ret, name,
+                      noparams ? "void" : params);
+
+        buf_addn (&fn, "{", 1);
+        if (closure && nc)
+            buf_addf (&fn,
+                      "\n    struct _lambda_env_%d *const _env = (struct "
+                      "_lambda_env_%d *)_env_;"
+                      "\n    (void)_env;",
+                      id, id);
+        else if (closure)
+            buf_add (&fn, "\n    (void)_env_;");
+        buf_add (&fn, nb + 1);
+        buf_add (&fn, "\n\n");
+
+        /* expressao que substitui a lambda */
+        char *expr;
+        if (!closure)
+        {
+            expr = strdup (name);
+        }
+        else if (!nc)
+        {
+            expr = xasprintf ("(%s){ %s, (void *)0 }", target->name, name);
+        }
+        else
+        {
+            Buf init = { 0 };
+            for (int k = 0; k < nc; k++)
+                buf_addf (&init, "%s%s%s", k ? ", " : "",
+                          caps[k].byref ? "&" : "", caps[k].name);
+            expr = xasprintf ("(%s){ %s, &(struct _lambda_env_%d){ %s } }",
+                              target->name, name, id, init.d);
+            free (init.d);
+        }
+
+        char *fnstr = buf_take (&fn);
+        char *t = xasprintf ("%.*s%s%s", (int)idx, s, expr, s + L.body_e + 1);
+        size_t at = top_level_start (t, idx);
+        const char *rest = t + at;
+        while (*rest == '\n')
+            rest++;
+        char *ns = xasprintf ("%.*s%s%s%s", (int)at, t, at ? "\n\n" : "",
+                              fnstr, rest);
+
+        free (s);
+        free (t);
+        free (fnstr);
+        free (name);
+        free (nb);
+        free (params);
+        free (ret);
+        free (expr);
+        s = ns;
+    }
+    return s;
+}
+
+int
+main (int argc, char **argv)
+{
+    if (argc < 2)
+    {
+        fprintf (stderr, "uso: %s in.c [out.c]\n", argv[0]);
+        return 1;
+    }
+    FILE *f = fopen (argv[1], "rb");
+    if (!f)
+    {
+        perror (argv[1]);
+        return 1;
+    }
+    fseek (f, 0, SEEK_END);
+    long sz = ftell (f);
+    fseek (f, 0, SEEK_SET);
+    char *src = malloc ((size_t)sz + 1);
+    if (!src)
+        die ("sem memoria");
+    size_t rd = fread (src, 1, (size_t)sz, f);
+    src[rd] = 0;
+    fclose (f);
+
+    char *out = process (src);
+    FILE *o = argc > 2 ? fopen (argv[2], "wb") : stdout;
+    if (!o)
+    {
+        perror (argv[2]);
+        return 1;
+    }
+    fputs (out, o);
+    if (argc > 2)
+        fclose (o);
+    return 0;
+}
