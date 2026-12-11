@@ -314,6 +314,7 @@ typedef struct
 typedef struct
 {
     char *canon, *name;
+    char *ret; /* tipo de retorno declarado na struct (ou NULL) */
 } mname_t;
 
 static ent_t *types, *vars, *fns;
@@ -370,6 +371,37 @@ is_method (const char *canon, const char *name, size_t len)
             && !memcmp (mnames[i].name, name, len))
             return 1;
     return 0;
+}
+
+/* o texto ja emitido termina num tipo (ex.: "void ")? ignora linhas de
+ * preprocessador e comentarios de linha */
+static int
+out_ends_with_type (const sb_t *o)
+{
+    size_t n = o->len;
+    while (n && isspace ((unsigned char)o->p[n - 1]))
+        n--;
+    if (!n || !(is_id (o->p[n - 1]) || o->p[n - 1] == '*'))
+        return 0;
+    size_t b = n;
+    while (b && o->p[b - 1] != '\n')
+        b--;
+    while (b < n && (o->p[b] == ' ' || o->p[b] == '\t'))
+        b++;
+    if (b < n && (o->p[b] == '#' || (o->p[b] == '/' && o->p[b + 1] == '/')))
+        return 0;
+    return 1;
+}
+
+static const char *
+method_ret (const char *canon, const char *name, size_t len)
+{
+    for (size_t i = 0; i < nmnames; i++)
+        if (mnames[i].ret && !strcmp (mnames[i].canon, canon)
+            && strlen (mnames[i].name) == len
+            && !memcmp (mnames[i].name, name, len))
+            return mnames[i].ret;
+    return NULL;
 }
 
 static void
@@ -701,7 +733,7 @@ do_struct (const char *s, size_t i, size_t k, sb_t *out)
         }
         for (size_t j = 0; j < nm; j++)
         {
-            mname_t mn = { tag, mv[j].name };
+            mname_t mn = { tag, mv[j].name, mv[j].prefix };
             PUSH (mnames, nmnames, cmnames, mn);
             if (!mv[j].body)
                 continue;
@@ -754,7 +786,61 @@ pass1 (const char *s)
                         cl = 0;
                 }
             }
-            if (k - i == 6 && !memcmp (s + i, "struct", 6))
+            size_t sdef = 0; /* struct T.m(...) { }: sem tipo de retorno */
+            if (depth == 0 && k - i == 6 && !memcmp (s + i, "struct", 6))
+            {
+                size_t a = skip_ws (s, k), b = a;
+                while (is_id (s[b]))
+                    b++;
+                if (b > a && s[b] == '.' && is_idstart (s[b + 1]))
+                {
+                    size_t c = b + 1, d = c;
+                    while (is_id (s[d]))
+                        d++;
+                    size_t l2 = skip_ws (s, d);
+                    if (s[l2] == '(')
+                    {
+                        size_t e = match_pair (s, l2, '(', ')');
+                        if (s[skip_ws (s, e)] == '{')
+                            sdef = a;
+                    }
+                }
+            }
+            if (sdef)
+            {
+                size_t b = sdef, c, d, l2, e;
+                while (is_id (s[b]))
+                    b++;
+                c = b + 1;
+                d = c;
+                while (is_id (s[d]))
+                    d++;
+                l2 = skip_ws (s, d);
+                e = match_pair (s, l2, '(', ')');
+                ent_t *ty = find_ent (types, ntypes, s + sdef, b - sdef);
+                const char *canon = (ty && ty->t.canon)
+                                        ? ty->t.canon
+                                        : dupn (s + sdef, b - sdef);
+                const char *ret = method_ret (canon, s + c, d - c);
+                int explicit_ret = out_ends_with_type (&out);
+                if (!ret && !explicit_ret)
+                    die ("'struct %.*s.%.*s': sem tipo de retorno e o metodo "
+                         "nao foi declarado na struct",
+                         (int)(b - sdef), s + sdef, (int)(d - c), s + c);
+                char *params = dupn (s + l2, e - l2);
+                if (!explicit_ret)
+                {
+                    sb_puts (&out, ret);
+                    sb_putc (&out, ' ');
+                }
+                sb_putc (&out, '_');
+                sb_puts (&out, canon);
+                sb_putc (&out, '_');
+                sb_putn (&out, s + c, d - c);
+                sb_puts (&out, fix_params (params, canon));
+                i = e;
+            }
+            else if (k - i == 6 && !memcmp (s + i, "struct", 6))
                 i = do_struct (s, i, k, &out);
             else if (cl)
             { /* void car_t.run(...) { ... } */
@@ -762,7 +848,7 @@ pass1 (const char *s)
                 const char *canon
                     = (ty && ty->t.canon) ? ty->t.canon : dupn (s + i, k - i);
                 char *params = dupn (s + lp, cl - lp);
-                mname_t mn = { (char *)canon, dupn (s + m0, m1 - m0) };
+                mname_t mn = { (char *)canon, dupn (s + m0, m1 - m0), NULL };
                 if (!is_method (canon, s + m0, m1 - m0))
                     PUSH (mnames, nmnames, cmnames, mn);
                 sb_putc (&out, '_');
