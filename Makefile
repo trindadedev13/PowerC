@@ -1,19 +1,22 @@
 CC = clang
 CFLAGS = -O3 -Wall -Wextra
 
-all: test
+all: init build/test
+
+init:
+	mkdir -p build
 
 clean:
-	rm -rf generated
-	rm -rf clambda cstructs test
+	rm -rf build
+	rm -rf test
 
-clambda: clambda.c
+build/clambda: tools/clambda.c
 	$(CC) $(CFLAGS) -o $@ $^
 
-cstructs: cstructs.c
+build/cstructs: tools/cstructs.c
 	$(CC) $(CFLAGS) -o $@ $^
 
-test: clambda cstructs test.c test.h
-	./cstructs -o generated/1 test.c
-	./clambda -o generated/2 generated/1/test.c
-	$(CC) $(CFLAGS) -o test generated/2/test.c
+build/test: build/clambda build/cstructs test.c test.h
+	./build/cstructs -o build/1 test.c
+	./build/clambda -o build/2 build/1/test.c
+	$(CC) $(CFLAGS) -o build/test build/2/test.c

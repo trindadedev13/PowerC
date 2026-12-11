@@ -6,7 +6,8 @@ typedef struct
 {
     int value;
 
-    // defined in the source file
+    // definido aqui
+    // implementado no test.c
     int withValue (Calculator *self, MultiplyCallback cb);
 } Calculator;
 
@@ -17,12 +18,11 @@ struct weel_t
 
 struct car_t
 {
-    // you can also implement the function here
+    // tambem da pra implementar direto no .h
     struct weel_t get_weel(struct car_t *_)
     {
         return (struct weel_t){255};
     }
 
-    // or in a source file
     void run(struct car_t *self);
 };
